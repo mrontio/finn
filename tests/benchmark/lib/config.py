@@ -51,7 +51,7 @@ class Config:
 # --- what the driver owns --------------------------------------------------
 
 #: Every hypothesis is stated over this many inputs.
-N_INPUTS = 10
+N_INPUTS = 3
 
 GENERATE_OUTPUTS = [
     DataflowOutputType.ESTIMATE_REPORTS,

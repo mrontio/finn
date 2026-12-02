@@ -14,14 +14,14 @@ These are **slow, hardware-toolchain tests** (they invoke Vivado/Vitis), marked
 `slow`, `vivado`, and `finn_examples`. They are not part of the per-PR or nightly
 `full` CI matrix; they run on their own `benchmark` cadence.
 
-`def.hs` states the whole interface — input, output and result atoms — in about
-forty lines. Read it first.
+The whole interface — input, output and result atoms — is stated as Haskell
+types in `CLAUDE.md`, in about forty lines. Read that first.
 
 ## Layout
 
 ```
 tests/benchmark/
-  def.hs                   # the interface, as types
+  CLAUDE.md                # the interface as types, and the invariants around it
   benchmark.py             # benchmark(spec) -> BenchmarkResult: the one build
   test_benchmark.py        # the hypotheses, asserted once per discovered spec
   lib/
