@@ -26,6 +26,7 @@ import math
 import numpy as np
 import os
 import qonnx.custom_op.registry as registry
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -57,7 +58,7 @@ from finn.transformation.streamline.reorder import (
     MoveScalarMulPastMatMul,
 )
 from finn.transformation.streamline.round_thresholds import RoundAndClipThresholds
-from finn.util.basic import launch_process_helper, resolve_xilinx_tool
+from finn.util.launcher import ToolFailed, run_tool
 
 logger = logging.getLogger(__name__)
 
@@ -606,26 +607,19 @@ def _render_hw_scripts(v80_shell_dir: Path, build_dir: Path, variables: dict) ->
 def _run_vivado(tcl_file: Path, hw_root: Path, log_file: Path, stage: str) -> None:
     """Run a single Vivado batch stage from a rendered TCL script.
 
-    Mirrors the direct-Vivado pattern used elsewhere in FINN; the rendered TCL
-    scripts ``exit 1`` on failure, so a non-zero return code is surfaced as a
-    ``RuntimeError`` pointing at the per-stage log.
+    Mirrors the direct-Vivado pattern used elsewhere in FINN: ``run_tool``
+    resolves Vivado, keeps the transcript beside ``log_file`` and a replay
+    script next to it, and raises on a nonzero exit. The rendered TCL scripts
+    ``exit 1`` on failure, so that is surfaced as a ``RuntimeError`` pointing at
+    the per-stage transcript.
     """
-    vivado = resolve_xilinx_tool("vivado")
-    cmd = [vivado, "-mode", "tcl", "-source", str(tcl_file), "-notrace"]
-    logger.info(f"[{stage}] {' '.join(cmd)} (cwd={hw_root})")
+    command = ["vivado", "-mode", "tcl", "-source", str(tcl_file), "-notrace"]
+    logger.info(f"[{stage}] {shlex.join(command)} (cwd={hw_root})")
+    stem = log_file.with_suffix("")
     try:
-        out, err = launch_process_helper(cmd, cwd=str(hw_root), check=True)
-    except subprocess.CalledProcessError as e:
-        with open(log_file, "w") as f:
-            f.write(e.output or "")
-            f.write("\n--- stderr ---\n")
-            f.write(e.stderr or "")
-        raise RuntimeError(f"V80 hw {stage} failed (vivado). See {log_file}") from e
-    with open(log_file, "w") as f:
-        f.write(out or "")
-        if err:
-            f.write("\n--- stderr ---\n")
-            f.write(err)
+        run_tool(command, cwd=hw_root, replay=stem.with_suffix(".sh"), transcript=stem)
+    except ToolFailed as failure:
+        raise RuntimeError(f"V80 hw {stage} failed (vivado). See {failure.transcript}") from failure
 
 
 def _run_cmake_configure(

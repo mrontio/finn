@@ -26,9 +26,19 @@ def uniform_frames(shape, datatype, seed: int = 0, count: int = N_INPUTS) -> Ver
     are a constant, so two runs of a model are comparable.
     """
     rng = np.random.default_rng(seed)
+    size = (count,) + tuple(shape)
     if datatype.is_integer():
-        frames = rng.integers(datatype.min(), datatype.max() + 1, (count,) + tuple(shape))
+        low, high = int(datatype.min()), int(datatype.max())
+        # A datatype's range is not its set of values: BIPOLAR runs from -1 to 1
+        # and holds no zero. Draw from what the datatype allows where that is
+        # narrower than its range; enumerating is only worth it when short.
+        span = np.arange(low, high + 1) if high - low < 256 else None
+        allowed = None if span is None else span[datatype.allowed(span)]
+        if allowed is not None and len(allowed) < len(span):
+            frames = rng.choice(allowed, size)
+        else:
+            frames = rng.integers(low, high + 1, size)
     else:
         # float inputs are normalised images far more often than not
-        frames = rng.uniform(0.0, 1.0, (count,) + tuple(shape))
+        frames = rng.uniform(0.0, 1.0, size)
     return frames.astype(np.float32)

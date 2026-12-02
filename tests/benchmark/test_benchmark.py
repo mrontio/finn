@@ -48,15 +48,21 @@ ESTIMATED_RESOURCES = ("lut", "bram", "uram", "dsp")
 
 
 def discover() -> list[BenchmarkSpec]:
-    """Every ``tests/benchmark/<model>/__init__.py`` that exports a ``SPEC``."""
+    """Every ``tests/benchmark/<model>/__init__.py`` that exports a spec.
+
+    A directory holding one network exports ``SPEC``; one holding a family of
+    them -- the BNN-PYNQ topologies, a model built for two boards -- exports
+    ``SPECS`` instead. Both are read, so neither kind of directory has to
+    pretend to be the other.
+    """
     root = os.path.dirname(os.path.abspath(__file__))
     specs = []
     for entry in sorted(os.listdir(root)):
         if not os.path.isfile(os.path.join(root, entry, "__init__.py")):
             continue
-        spec = getattr(importlib.import_module(entry), "SPEC", None)
-        if isinstance(spec, BenchmarkSpec):
-            specs.append(spec)
+        module = importlib.import_module(entry)
+        declared = getattr(module, "SPECS", None) or [getattr(module, "SPEC", None)]
+        specs.extend(spec for spec in declared if isinstance(spec, BenchmarkSpec))
     return specs
 
 

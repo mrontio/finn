@@ -6,155 +6,150 @@ SPDX-License-Identifier: BSD-3-Clause
 # FINN benchmark suite
 
 End-to-end build benchmarks for a set of reference models (the former
-`finn-examples`). Each model has a parametrized pytest that runs a full
-`build_dataflow` flow for one or more target boards, checks that the expected
-build-product artifacts were produced, and records per-build report metrics for
-tracking over time.
+`finn-examples`). Each model directory contributes a `BenchmarkSpec` and nothing
+else; the suite builds it once and asserts a fixed set of hypotheses about the
+numbers that come back.
 
 These are **slow, hardware-toolchain tests** (they invoke Vivado/Vitis), marked
 `slow`, `vivado`, and `finn_examples`. They are not part of the per-PR or nightly
 `full` CI matrix; they run on their own `benchmark` cadence.
 
+`def.hs` states the whole interface — input, output and result atoms — in about
+forty lines. Read it first.
+
 ## Layout
 
 ```
 tests/benchmark/
-  benchmark_helpers.py     # shared factory, board->shell logic, output lists, aggregation
-  conftest.py              # bench_recorder fixture + session-end aggregation
-  models/                  # ONNX models (fetched by download_models.sh) + export scripts
-  verification_io/         # golden input/output .npy pairs (not in git; see VERIFICATION_IO)
+  def.hs                   # the interface, as types
+  benchmark.py             # benchmark(spec) -> BenchmarkResult: the one build
+  test_benchmark.py        # the hypotheses, asserted once per discovered spec
+  lib/
+    config.py              # what a spec may ask for, and what the driver owns
+    steps.py               # the pipeline as data, and where a spec deviates
+    result.py              # what a finished build is worth, read back off disk
+    util.py                # the helpers a model directory reaches for
+  models/                  # ONNX models (fetched by download_models.sh)
   <model>/
-    test_build_<model>.py  # the parametrized build test
-    folding_config/        # per-(model[,board]) folding JSONs
-    specialize_layers_config/
+    __init__.py            # SPEC (one network) or SPECS (a family)
+    custom_steps_*.py      # that model's build steps, if it has any
 ```
 
 ## Running
 
 ```bash
-# all benchmark builds
+# every hypothesis about every model
 pytest -m finn_examples
 
-# a single model
-pytest -k "test_build_gtsrb"
+# a single model (the id is the spec's name)
+pytest tests/benchmark/test_benchmark.py -k cnv_1w1a_gtsrb
+
+# just the harness's own tests, which need no toolchain
+pytest tests/benchmark/test_benchmark.py -k "not finn_examples" -m "not slow"
 ```
 
-`FINN_ROOT` must point at the repo (the suite resolves models/configs/goldens
-relative to it). Models are fetched by `models/download_models.sh`.
+`FINN_ROOT` must point at the repo; models are fetched by
+`models/download_models.sh`. Run the suite with `--dist=loadgroup` under xdist:
+every hypothesis about a model is grouped onto the worker that built it, so the
+build happens once.
 
-### Environment variables
+## Anatomy of a spec
 
-| Var | Default | Effect |
-|-----|---------|--------|
-| `VERIFICATION_EN` | `0` | When truthy (`1`/`true`/`yes`/`on`), run the numeric cppsim/rtlsim verification steps; a failed step fails the test. Off by default for faster benchmark runs. |
-| `VERIFICATION_IO` | in-repo `verification_io/` | Override the directory holding the golden `*.npy` I/O. |
-
-Some multi-board models additionally scope verification to a single baseline board
-(`AUP-ZU3_8GB`), so only the baseline build verifies even when `VERIFICATION_EN=1`.
-
-### Results
-
-After a session, `conftest.py` folds every build's `report/*.json` into one
-timestamped artifact under `$FINN_BUILD_DIR/benchmark_results/`
-(`results_<UTC>.json` + a flat `.csv`) for over-time comparison.
-
-## Anatomy of a benchmark test
-
-Each `test_build_<model>.py` has three layers:
-
-1. **`configure_build(board, output_dir, **overrides)`** — holds that model's
-   *fixed* configuration (its folding/specialize configs, clock, custom steps,
-   verification I/O) and leaves everything else open. It merges `**overrides`
-   last, then hands off to the shared factory:
-
-   ```python
-   def configure_build(board, output_dir, **overrides):
-       folding, specialize = benchmark_config_paths("gtsrb", f"gtsrb_folding_config_{board}", "gtsrb_specialize_layers")
-       cfg = dict(                       # model-fixed fields, visible here
-           folding_config_file=folding,
-           specialize_layers_config_file=specialize,
-           synth_clk_period_ns=10.0,
-           verify_steps=get_verify_steps(verif_steps),
-           ...
-       )
-       cfg.update(overrides)             # caller-supplied openings win
-       return make_benchmark_cfg(board, output_dir, **cfg)
-   ```
-
-2. **`make_benchmark_cfg(board, output_dir, **overrides)`** (in
-   `benchmark_helpers.py`) — fills the cross-model defaults every build shares,
-   then forwards `**overrides` straight to `DataflowBuildConfig`:
-   - `enable_build_pdb_debug=False`
-   - `generate_outputs=DEFAULT_BUILD_OUTPUTS` (the standard 6 products)
-
-   The `fpga_part`, `vitis_platform` and `shell_flow_type` are left unset: the
-   builder resolves them from the `board` at build time (Zynq → `VIVADO_ZYNQ`,
-   Alveo → `VITIS_ALVEO`, V80 → `SLASH_ALVEO`), so the benchmark layer only needs
-   to supply the board.
-
-   Any config field can be set (or a default overridden) without the factory
-   knowing the signature. One special case: passing a key as `None` **drops** it
-   so the `DataflowBuildConfig` default stands.
-
-3. **The test** — a thin orchestrator: build the cfg, run
-   `build.build_dataflow_cfg`, register with `bench_recorder`, and assert on the
-   output products via `check_build_outputs` and on the verification results via
-   `check_verification`.
-
-## Extending: add a build case with different settings
-
-Because `configure_build` forwards `**overrides` and merges them *over* the
-model's fixed config, a new build variant is just a parametrized override — no
-change to `configure_build` or the factory. Widen the test's parametrization to
-carry an overrides dict:
+A model directory exports a `BenchmarkSpec`: a name, a thunk that loads the
+ONNX, a `Config`, and — only if the model needs one — a `StepInjection`.
 
 ```python
-GTSRB_BUILDS = [
-    ("AUP-ZU3_8GB", {}),                                   # baseline
-    # estimate-only variant (stop before synth):
-    ("AUP-ZU3_8GB", {"generate_outputs": [DataflowOutputType.ESTIMATE_REPORTS]}),
-    # a FIFO-sizing strategy variant:
-    ("AUP-ZU3_8GB", {"auto_fifo_strategy": "heuristic_analytical"}),
-    # reuse a cached synthesized model with a different FIFO-annotated folding JSON:
-    ("AUP-ZU3_8GB", {"folding_config_file": my_strategy_json}),
-]
-
-@pytest.mark.parametrize("board,extra", GTSRB_BUILDS)
-def test_gtsrb(board, extra, bench_recorder):
-    cfg = configure_build(board, output_dir, **extra)
-    ...
+SPEC = BenchmarkSpec(
+    name="cnv_1w1a_gtsrb",
+    onnx=lambda: ModelWrapper(suite_dir("models", "cnv_1w1a_gtsrb.onnx")),
+    config=Config(
+        target_fps=1000,
+        device=Device(board="AUP-ZU3_8GB", clock_period_ns=10.0),
+        mlo=None,
+        verification=uniform_frames((3, 32, 32), DataType["UINT8"], seed=0),
+    ),
+    injection=StepInjection(
+        before={STOCK["step_qonnx_to_finn"]: (ADD_PREPROC, ADD_POSTPROC)},
+    ),
+)
 ```
 
-An override wins over the model's baked-in default (last `update` wins), so a
-case can replace even a model-fixed field such as `folding_config_file` or
-`steps`. `benchmark_helpers.find_cached_build(prefix)` is a helper for flows that
-reuse a previously synthesized build (e.g. re-running only a later step) instead
-of rebuilding from scratch.
+A directory holding a family of networks — the BNN-PYNQ topologies, a model
+built for two boards — exports `SPECS`, a list, instead. Both are discovered
+automatically; nothing has to be registered.
 
-## Adding a new model
+### Config
 
-1. Add the ONNX model under `models/` (and wire its fetch into
-   `download_models.sh`).
-2. Create `<model>/folding_config/` and `<model>/specialize_layers_config/`
-   JSONs for each target board.
-3. Add `<model>/test_build_<model>.py` following the three-layer anatomy above.
-4. Add `verification_io/<model>_input.npy` / `_output.npy` if the model should be
-   verified.
+`Config` is deliberately short, and it is the whole of what a model may ask for:
 
-## FIFO sizing tests
+| Field | What it says |
+|-------|--------------|
+| `target_fps` | the throughput the build is folded to reach, and the first hypothesis |
+| `device` | board and clock period; the fpga part, vitis platform and shell flow are resolved from the board |
+| `mlo` | `None`, or an `MLO(hierarchy, node_range)` loop-body marker |
+| `verification` | the `N_INPUTS` input frames, a constant of the directory |
 
-Each model's test file also carries `test_<model>_fifo_sizing[<board>-<strategy>]`
-(marker `fifo_sizing`): the committed folding, with FIFOs sized by
-`heuristic_analytical` or `heuristic_rtlsim`.
+Everything else — output products, verification steps, batch size, FIFO sizing,
+threshold handling — is owned by `lib/config.py` rather than per model, so what
+the suite measures is FINN's own defaults and not a configuration tuned per
+model until it passed. There is no folding config and no specialize-layers
+config: `target_fps` is what drives the parallelisation.
 
-The test resumes the `phase_convert_to_hardware` checkpoint of a cached estimate-only build
-with the committed folding (`$FINN_BUILD_DIR/est_<model>_<board>_*`), builds up to stitched
-IP (no bitfile) and passes if the stitched-IP rtlsim output matches the golden output and
-the rtlsim throughput is at least 98 % of the build's own analytic estimate.
-Numbers (estimated and rtlsim throughput, FIFO storage, step times) are written to
-`report/feature_metrics.json`. The shared code is `run_feature_build` in `benchmark_helpers.py`.
+The expected output is **not** declared. The harness takes it itself, by running
+the graph on `verification` just before the dataflow partition is cut — the last
+point at which the model is still a whole network that executes in Python, and
+the first at which every step the spec asked for has been applied.
+
+### StepInjection
+
+Deviations from the default pipeline are stated as data: `before`, `instead` and
+`after`, each a map from an anchor to a tuple of steps. An anchor is a `Phase` or
+a stock `Step` (`STOCK["step_tidy_up"]`), and an empty tuple in `instead` drops
+the step entirely.
+
+```python
+StepInjection(instead={Phase.OPTIMIZE_MODEL: (STREAMLINE,)})   # custom streamline
+StepInjection(after={STOCK["step_tidy_up"]: (PRE_STREAMLINE,)})
+StepInjection(instead={STOCK["step_qonnx_to_finn"]: ()})       # already FINN dialect
+```
+
+FINN silently ignores an injection keyed on a name that never runs, so
+`lib/steps.py` rejects anything unsound before the build starts: an unknown
+anchor, a step inside a phase that branches on the model, or an injection around
+a step some other deviation has removed.
+
+## The hypotheses
+
+One test each, over the shared build, so a model that misses one still reports a
+verdict on all the others:
+
+| Test | Claim |
+|------|-------|
+| `test_fps_target` | the simulated design reaches `target_fps`, less 5 % |
+| `test_analytic_throughput_correspondence` | the estimate predicts the simulation within 10 % |
+| `test_utilisation_correspondence[lut/bram/uram/dsp]` | the estimate predicts the synthesised design within 10 % |
+| `test_semantic_conservation` | cppsim and rtlsim agree exactly, frame for frame |
+| `test_simulation_hardware_correspondence` | the simulation predicts the board (skipped: nothing runs the deployment package yet) |
+
+## Adding a model
+
+1. Put the ONNX under `models/` and wire its fetch into `download_models.sh`.
+2. Add `<model>/__init__.py` exporting `SPEC` (or `SPECS`).
+3. If the model needs build steps of its own, put them beside it and name them
+   in a `StepInjection`.
+
+There is nothing else to register: `test_benchmark.discover()` imports every
+directory that has an `__init__.py` and collects whatever specs it exports.
+
+## Aggregation
+
+`benchmark_helpers.py` folds a set of build directories' `report/*.json` into one
+timestamped JSON + CSV for over-time comparison, and runs standalone:
 
 ```bash
-pytest tests/benchmark/gtsrb/test_build_gtsrb.py -m fifo_sizing -k heuristic_analytical
-pytest tests/benchmark -m fifo_sizing -k heuristic_analytical -n 4 --dist loadgroup
+python benchmark_helpers.py [model:board:]BUILD_DIR ...
 ```
+
+It is a leftover of the retired per-model `test_build_<model>.py` flow, along
+with the `bench_recorder` fixture in `conftest.py` and the `fifo_sizing` marker
+in `setup.cfg`; none of them has a caller in the suite any more.

@@ -1,0 +1,107 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""The BNN-PYNQ family: three topologies, three quantisations, three boards.
+
+``tfc`` and ``lfc`` are MNIST MLPs and ``cnv`` is the CIFAR-10 convnet, each at
+one or two of w1a1/w1a2/w2a2. Every one of them builds on the baseline
+``AUP-ZU3_8GB``; ``cnv`` additionally builds on ``KV260_SOM`` and ``U55C``,
+which is where the other two shell flows get exercised.
+"""
+
+import os
+import torch
+from brevitas.export import export_qonnx
+from lib.config import Config, Device
+from lib.steps import STOCK, Step, StepInjection
+from lib.util import suite_dir, uniform_frames
+from qonnx.core.datatype import DataType
+from qonnx.core.modelwrapper import ModelWrapper
+from qonnx.transformation.fold_constants import FoldConstants
+from qonnx.transformation.infer_shapes import InferShapes
+from qonnx.transformation.insert_topk import InsertTopK
+from qonnx.transformation.merge_onnx_models import MergeONNXModels
+from qonnx.util.cleanup import cleanup as qonnx_cleanup
+
+from benchmark import BenchmarkSpec
+from finn.transformation.qonnx.convert_qonnx_to_finn import ConvertQONNXtoFINN
+from finn.util.basic import make_build_dir
+from finn.util.pytorch import ToTensor
+
+
+def _add_preproc(model, cfg):
+    """Merge the ToTensor division onto the front, so the input is raw uint8.
+
+    The BNN-PYNQ nets are trained on ToTensor-normalised images (raw uint8 over
+    255). Folding that division into the inference graph is what lets the
+    accelerator be handed camera or dataset bytes directly.
+    """
+    in_name = model.get_first_global_in()
+    preproc_file = os.path.join(make_build_dir("bnn_preproc_"), "preproc.onnx")
+    export_qonnx(
+        ToTensor(), torch.randn(model.get_tensor_shape(in_name)), preproc_file, opset_version=13
+    )
+    qonnx_cleanup(preproc_file, out_file=preproc_file)
+    preproc = ModelWrapper(preproc_file)
+    preproc = preproc.transform(ConvertQONNXtoFINN())
+    preproc = preproc.transform(InferShapes())
+    preproc = preproc.transform(FoldConstants())
+    model = model.transform(MergeONNXModels(preproc))
+    model.set_tensor_datatype(model.get_first_global_in(), DataType["UINT8"])
+    return model
+
+
+def _add_postproc(model, cfg):
+    """Return the predicted class rather than the raw N-class vector.
+
+    The Brevitas BNN-PYNQ exports end at the final MatMul; convert_to_hw turns
+    the appended TopK into an HWTopK node.
+    """
+    return model.transform(InsertTopK(k=1))
+
+
+ADD_PREPROC = Step("step_add_preproc", _add_preproc)
+ADD_POSTPROC = Step("step_add_postproc", _add_postproc)
+
+#: Both steps run on the QONNX graph, so they go before the dialect conversion.
+INJECTION = StepInjection(before={STOCK["step_qonnx_to_finn"]: (ADD_PREPROC, ADD_POSTPROC)})
+
+#: Raw uint8 pixels, which is what each graph takes once the preproc is on:
+#: MNIST for the two MLP topologies, CIFAR-10 for the convnet.
+MNIST = uniform_frames((1, 28, 28), DataType["UINT8"], seed=0)
+CIFAR10 = uniform_frames((3, 32, 32), DataType["UINT8"], seed=0)
+
+BASELINE = Device(board="AUP-ZU3_8GB", clock_period_ns=10.0)
+
+
+def _spec(model: str, frames, target_fps: int, device: Device = BASELINE) -> BenchmarkSpec:
+    name = model if device is BASELINE else "%s_%s" % (model, device.board)
+    return BenchmarkSpec(
+        name=name,
+        onnx=lambda: ModelWrapper(suite_dir("models", "%s.onnx" % model)),
+        config=Config(
+            target_fps=target_fps,
+            device=device,
+            mlo=None,
+            verification=frames,
+        ),
+        injection=INJECTION,
+    )
+
+
+#: The baseline board builds every (topology, quantisation); correctness is
+#: part-independent across the suite's UltraScale+ targets. The other two boards
+#: build one representative each, for their distinct shell flow and fabric fit:
+#: ``KV260_SOM`` the Zynq one and ``U55C`` the Alveo one.
+SPECS = [
+    _spec("tfc-w1a1", MNIST, 100_000),
+    _spec("tfc-w1a2", MNIST, 100_000),
+    _spec("tfc-w2a2", MNIST, 100_000),
+    _spec("lfc-w1a1", MNIST, 20_000),
+    _spec("lfc-w1a2", MNIST, 5_000),
+    _spec("cnv-w1a1", CIFAR10, 2_000),
+    _spec("cnv-w1a2", CIFAR10, 500),
+    _spec("cnv-w2a2", CIFAR10, 500),
+    _spec("cnv-w1a2", CIFAR10, 500, Device(board="KV260_SOM", clock_period_ns=10.0)),
+    _spec("cnv-w2a2", CIFAR10, 500, Device(board="U55C", clock_period_ns=10.0)),
+]
