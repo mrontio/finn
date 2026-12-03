@@ -43,7 +43,7 @@ project(v80_shell)
 
 # This CMake builds ONLY the V80 software (the pybind11 runtime module `v80_rt`).
 # The FPGA hardware is built directly via Vivado from the FINN build step
-# (tests/benchmark/bert/custom_steps.py:step_v80_hw_build).
+# (tests/benchmark/boards/v80/__init__.py: SHELL_BUILD).
 set(V80_SHELL_DIR ${CMAKE_SOURCE_DIR})
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${V80_SHELL_DIR}/cmake)
 message(STATUS "** V80 shell directory: ${V80_SHELL_DIR}")

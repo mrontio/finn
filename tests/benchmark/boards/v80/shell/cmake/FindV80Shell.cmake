@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.18)
 # V80 shell software build (pybind11 runtime module only).
 #
 # The FPGA hardware is built directly via Vivado from the FINN build step
-# (tests/benchmark/bert/custom_steps.py:step_v80_hw_build). This module only
+# (tests/benchmark/boards/v80/__init__.py: SHELL_BUILD). This module only
 # builds the Python extension `v80_rt` and stages the deployment artifacts.
 # =============================================================================
 project(v80_shell LANGUAGES C CXX)
