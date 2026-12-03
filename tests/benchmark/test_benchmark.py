@@ -16,7 +16,7 @@ import importlib
 import numpy as np
 import os
 from lib.config import N_INPUTS
-from lib.result import Failed, Produced, Stage
+from lib.result import Failed, Produced, Stage, _accelerator
 from lib.steps import (
     REFERENCE_ANCHOR,
     STEP_OWNER,
@@ -145,6 +145,30 @@ def test_frames_are_constant_per_seed():
     )
 
 
+def test_utilisation_reads_the_accelerator_without_its_interface():
+    """The built side must cover what the estimate covers, and no more.
+
+    ``(top)`` carries the shell and the DMA engines as well, and comparing it
+    against a layer estimate made the hypothesis unmeetable for every model.
+    """
+    resources = {
+        "(top)": {"LUT": 9000, "BRAM_36K": 5},
+        # FINN gives the IODMA a partition of its own and puts the width
+        # converter feeding it in there too: both are interface
+        "StreamingDataflowPartition_0_IODMA_hls_0": {"LUT": 1000, "BRAM_36K": 2},
+        "StreamingDataflowPartition_0_StreamingDataWidthConverter_rtl_0": {"LUT": 100},
+        "StreamingDataflowPartition_1_MVAU_hls_0": {"LUT": 600, "BRAM_36K": 1},
+        "StreamingDataflowPartition_1_MVAU_hls_1": {"LUT": 200, "BRAM_18K": 1},
+        "StreamingDataflowPartition_2_IODMA_hls_0": {"LUT": 1000},
+    }
+    assert _accelerator(resources) == {"LUT": 800, "BRAM_36K": 1, "BRAM_18K": 1}
+
+
+def test_utilisation_needs_something_to_read():
+    with pytest.raises(ValueError):
+        _accelerator({"(top)": {"LUT": 9000}})
+
+
 def test_the_reference_step_has_somewhere_to_run():
     steps = resolved(StepInjection())
     anchor = _anchor_name(REFERENCE_ANCHOR)
@@ -251,10 +275,14 @@ def test_analytic_throughput_correspondence(spec, built):
 @pytest.mark.parametrize("resource", ESTIMATED_RESOURCES)
 @hypothesis
 def test_utilisation_correspondence(spec, resource, built):
-    """[Utilisation Correspondence] the estimate predicts the synthesised design.
+    """[Utilisation Correspondence] the estimate predicts the synthesised accelerator.
 
     One case per resource: a design can estimate its LUTs well and its BRAMs
     badly, and both verdicts are worth having.
+
+    The accelerator, not the whole design: the estimate covers the layers FINN
+    generated, so the DMA engines and the shell around them are left out of the
+    built side by :func:`lib.result._accelerator`.
     """
     output = built(spec)
     estimated = getattr(expect(output.analytic).utilisation, resource)

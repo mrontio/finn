@@ -13,6 +13,7 @@ import glob
 import json
 import numpy as np
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Generic, Mapping, TypeVar
 
@@ -114,6 +115,44 @@ def _utilisation(totals: Mapping[str, Any]) -> Utilisation:
     )
 
 
+#: The layer that makes a partition part of the interface rather than part of
+#: the accelerator. FINN gives each IODMA a dataflow partition of its own and
+#: puts the width converter that feeds it in there too, so the whole partition
+#: goes, not just the instance named here.
+INTERFACE_LAYERS = ("IODMA",)
+
+_PARTITION = re.compile(r"(StreamingDataflowPartition_\d+)_")
+
+
+def _accelerator(resources: Mapping[str, Any]) -> dict[str, int]:
+    """Sum the instances the accelerator is made of, per resource.
+
+    ``(top)`` is the whole synthesised design: the accelerator, but also the
+    DMA engines, the AXI interconnect and the processing-system wrapper around
+    it. ``estimate_layer_resources`` models only the layers FINN generated, so
+    reading ``(top)`` compared a design against an estimate of a part of it,
+    and no model could meet the hypothesis. tfc-w1a1 estimates 1969 LUT and
+    synthesises 1284 across its compute partition -- but 8412 at the top.
+    """
+    partitions: dict[str, list[str]] = {}
+    for instance in resources:
+        if instance == "(top)":
+            continue
+        match = _PARTITION.match(instance)
+        partitions.setdefault(match.group(1) if match else instance, []).append(instance)
+
+    totals: dict[str, int] = {}
+    for instances in partitions.values():
+        if any(layer in i for i in instances for layer in INTERFACE_LAYERS):
+            continue
+        for instance in instances:
+            for resource, used in resources[instance].items():
+                totals[resource] = totals.get(resource, 0) + used
+    if not totals:
+        raise ValueError("post_synth_resources.json holds no accelerator instances")
+    return totals
+
+
 def _outputs(output_dir: str, step: VerificationStepType) -> Outputs:
     """The frames a verification step produced, in order.
 
@@ -156,10 +195,10 @@ def _simulation(output_dir: str) -> SimulationResult:
 
 def _hardware(output_dir: str) -> HardwareResult:
     report = os.path.join(output_dir, "report")
-    resources = _load(os.path.join(report, "post_synth_resources.json"))["(top)"]
+    resources = _load(os.path.join(report, "post_synth_resources.json"))
     timing = _load(os.path.join(report, "ooc_synth_and_timing.json"))
     return HardwareResult(
-        utilisation=_utilisation(resources),
+        utilisation=_utilisation(_accelerator(resources)),
         achieved_clock_mhz=float(timing["fmax_mhz"]),
         # FINN builds a deployment package and stops; nothing runs it yet.
         board=None,
