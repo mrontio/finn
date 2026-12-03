@@ -127,7 +127,7 @@ verdict on all the others:
 |------|-------|
 | `test_fps_target` | the simulated design reaches `target_fps`, less 5 % |
 | `test_analytic_throughput_correspondence` | the estimate predicts the simulation within 10 % |
-| `test_utilisation_correspondence[lut/bram/uram/dsp]` | the estimate predicts the synthesised design within 10 % |
+| `test_utilisation_correspondence[lut/bram/uram/dsp]` | the estimate predicts the synthesised accelerator within 10 % |
 | `test_semantic_conservation` | cppsim and rtlsim agree exactly, frame for frame |
 | `test_simulation_hardware_correspondence` | the simulation predicts the board (skipped: nothing runs the deployment package yet) |
 
