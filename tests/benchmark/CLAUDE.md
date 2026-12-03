@@ -21,6 +21,8 @@ The FINN benchmark suite builds a set of reference models (the former `finn-exam
 - Deviations from the default pipeline are stated as a `StepInjection`, not as a hand-written `steps` list. FINN silently ignores an injection keyed on a name that never runs; `lib/steps.py` rejects those before the build starts, and it only sees what went through it.
 - One build per spec. Every hypothesis reads that same `BenchmarkResult`, because a build is hours of synthesis.
 - A model directory exports `SPEC` or `SPECS` and its own steps. Nothing registers it: `test_benchmark.discover()` imports every directory holding an `__init__.py`.
+- A step that writes something declares it. `GenerateStep` returns a `Manifest` and `lib/steps.py` checks the declared artifacts exist before the build moves on, so a missing report fails at the step that owed it rather than hours later in `lib/result.py`. Nothing downstream reconstructs a path by globbing a directory.
+- The build and the board are separate arrows. `benchmark` ends at a `Deployment`; `executeShell` runs on the machine holding the card, after synthesis, with privileges the build does not have. `HardwareResult` carries `Maybe BoardRun` because the first can succeed without the second.
 
 ## Type Specification
 
@@ -42,7 +44,7 @@ data Device = String ClockPeriod
 data MLOSetting =
   NoMLO
   | MLO Hierarchy Range
-data VerificationInput = Numpy Tensor      -- the input frames, a constant
+data VerificationInput = Numpy Tensor
 data Config = (TargetFPS, Device, MLOSetting, VerificationInput)
 
 --- Step injection
@@ -53,7 +55,10 @@ data Phase =
   | OptimizeHardware
   | BuildHardware
   | GenerateOutputs
-data Step = Step String ((ModelWrapper, DataflowBuildConfig) -> ModelWrapper)
+data StepOutput =
+  TransformStep ModelWrapper
+  | GenerateStep (IO (ModelWrapper, Manifest))
+data Step = Step String ((ModelWrapper, DataflowBuildConfig) -> StepOutput)
 data Anchor = AtPhase Phase | AtStep Step
 data StepInjection = StepInjection
                      { before  :: Map Anchor [Step]
@@ -61,6 +66,58 @@ data StepInjection = StepInjection
                      , after   :: Map Anchor [Step]
                      }
 
+-- Artifact Specification
+
+--- Artifact payloads
+newtype StitchedIPDir  = StitchedIPDir  FilePath
+newtype BitfilePath    = BitfilePath    FilePath
+newtype ShellBitstream = ShellBitstream FilePath
+newtype RuntimeDir     = RuntimeDir     FilePath
+newtype XferConfig     = XferConfig     FilePath
+newtype ReferenceDir   = ReferenceDir   FilePath
+data VerificationStep = Cppsim | Rtlsim
+data FrameIndex = Int
+
+--- Artifacts
+data Artifact =
+  EstimateNetworkPerformance
+  | EstimateLayerResources
+  | RtlsimPerformance
+  | PostSynthResources
+  | OocSynthAndTiming
+  | VerificationOutput VerificationStep FrameIndex
+  | ReferenceOutput
+  | StitchedIP
+  | Bitfile
+  | DeploymentBitstream
+  | DeploymentRuntime
+  | DeploymentConfig
+  | DeploymentReference
+data Manifest = Map Artifact FilePath
+
+--- Artifact readers
+estimateNetworkPerformance :: Manifest -> Stage Cycles
+estimateLayerResources     :: Manifest -> Stage Utilisation
+rtlsimPerformance          :: Manifest -> Stage Cycles
+postSynthResources         :: Manifest -> Stage Utilisation
+oocSynthAndTiming          :: Manifest -> Stage AchievedClock
+verificationOutput         :: VerificationStep -> FrameIndex -> Manifest -> Stage Tensor
+referenceOutput            :: Manifest -> Stage Tensor
+stitchedIP                 :: Manifest -> Stage StitchedIPDir
+bitfile                    :: Manifest -> Stage BitfilePath
+deployment                 :: Manifest -> Stage Deployment
+
+-- Board Specification
+data Deployment = Deployment ShellBitstream RuntimeDir XferConfig ReferenceDir
+data HostConfig = HostConfig PciBus QueueMax
+data BatchSize = Int
+data BoardBackend = BoardBackend
+                    { boardName    :: String
+                    , shellBuild   :: StitchedIPDir -> IO Manifest
+                    , executeShell :: Deployment -> HostConfig -> BatchSize -> IO BoardRun
+                    }
+
+backendFor :: String -> Maybe BoardBackend
 
 -- Output Specification
 data Stage a = Produced a | Failed Reason
