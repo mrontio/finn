@@ -100,7 +100,7 @@ LOOP_BODY = MLO(
 #: committed model -- there is none -- so it is declared here and has to match
 #: the export put at :data:`MODEL`.
 SEQUENCE_LENGTH = 128
-HIDDEN_SIZE = 768
+HIDDEN_SIZE = 384
 
 #: Activations rather than images, so the frames are drawn over the range the
 #: ported ``step_generate_reference_io`` used. What the model makes of them is
