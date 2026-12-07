@@ -56,14 +56,7 @@ recho () {
   echo -e "${RED}ERROR: $1${NC}"
 }
 
-# FINN_ROOT is bind-mounted, so several containers can share one checkout --
-# the benchmark suite runs one container per model. Every install below writes
-# into that shared tree: qonnx by moving pyproject.toml aside by a fixed name,
-# the editable installs through the .egg-info they drop in each source dir. Run
-# concurrently they race, and the loser dies on the entrypoint's set -e with
-# "mv: cannot stat .../deps/qonnx/pyproject.toml" because the other container
-# had already moved it. Serialise the whole block on a lock in the shared tree.
-# Held only for the installs, which are seconds once the image is warm.
+# Install lock for multiple instance invocations
 _install_lock="${FINN_ROOT}/deps/.finn_entrypoint_install.lock"
 if exec 9>"$_install_lock" 2>/dev/null; then
   flock 9 || yecho "could not lock $_install_lock, installing unserialised"
@@ -96,7 +89,7 @@ else
   exit -1
 fi
 
-# nothing below this point writes to the shared checkout
+# Unlock install locks
 flock -u 9 2>/dev/null || true
 exec 9>&- 2>/dev/null || true
 
