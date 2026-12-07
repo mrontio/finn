@@ -122,8 +122,9 @@ def _write_reference_output(model: ModelWrapper, cfg: DataflowBuildConfig) -> Mo
     frames = np.load(cfg.verify_input_npy)
     inp = model.graph.input[0].name
     out = model.graph.output[0].name
+    shape = tuple(model.get_tensor_shape(inp))
     # frame by frame: an export with a fixed batch dimension cannot take all N
-    expected = [execute_onnx(model, {inp: frame[np.newaxis]})[out] for frame in frames]
+    expected = [execute_onnx(model, {inp: frame.reshape(shape)})[out] for frame in frames]
     np.save(cfg.verify_expected_output_npy, np.concatenate(expected, axis=0))
     return model
 
