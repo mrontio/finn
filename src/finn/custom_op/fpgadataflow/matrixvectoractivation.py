@@ -724,6 +724,46 @@ class MVAU(HWCustomOp):
         rows between PEs is not as expected (n_thres_steps)"""
         return ret.reshape(1, pe, tmem, n_thres_steps)
 
+    def get_dynamic_weight_split(self):
+        """``(n_mats, n_reps)`` for ``mem_mode`` ``dynamic``."""
+        vecs = list(self.get_nodeattr("numInputVectors"))
+        n_reps = int(vecs[-1])
+        n_mats = int(np.prod(vecs)) // n_reps
+        return n_mats, n_reps
+
+    def dynamic_weight_file_name(self, code_gen_dir, mat_ind):
+        """Path of the per-matrix weight npy for ``mem_mode`` "dynamic"."""
+        return "{}/input_1_{}.npy".format(code_gen_dir, mat_ind)
+
+    def make_dynamic_weight_files(self, weight_operand, code_gen_dir):
+        "Write one weight npy per matrix of a dynamic second operand."
+        mw = self.get_nodeattr("MW")
+        mh = self.get_nodeattr("MH")
+        n_mats, n_reps = self.get_dynamic_weight_split()
+        assert weight_operand.size == n_mats * mw * mh, (
+            "dynamic weight operand has %d elements, expected %d = %d x (%d x %d); "
+            "numInputVectors %s disagrees with the operand shape %s"
+            % (
+                weight_operand.size,
+                n_mats * mw * mh,
+                n_mats,
+                mw,
+                mh,
+                self.get_nodeattr("numInputVectors"),
+                weight_operand.shape,
+            )
+        )
+        # the matrix dims are the trailing two, so the leading dims flatten to
+        # the matrix index in the order the stream replays them
+        matrices = weight_operand.reshape(n_mats, mw, mh)
+        for mat_ind in range(n_mats):
+            self.make_weight_file(
+                matrices[mat_ind],
+                "decoupled_npy",
+                self.dynamic_weight_file_name(code_gen_dir, mat_ind),
+            )
+        return n_mats, n_reps
+
     def get_hw_compatible_weight_tensor(self, orig_weight_matrix):
         """Convert the original numpy weight matrix orig_weight_matrix into
         a form suitable for passing to the hlslib call:

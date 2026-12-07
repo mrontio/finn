@@ -207,7 +207,16 @@ class MVAU_hls(MVAU, HLSBackend):
         )
 
         mem_mode = self.get_nodeattr("mem_mode")
-        if mem_mode in ["internal_decoupled", "external", "external_mem", "dynamic"]:
+        if mem_mode == "dynamic":
+            # the kernel buffers one matrix and replays it for numInputVectors[-1].
+            n_mats, n_reps = self.get_dynamic_weight_split()
+            for mat_ind in range(n_mats):
+                self.code_gen_dict["$READNPYDATA$"].append(
+                    "for(unsigned rep = 0; rep < %d; rep++) "
+                    'npy2tensorstream<%s>("%s", in1_V);'
+                    % (n_reps, npy_type, self.dynamic_weight_file_name(code_gen_dir, mat_ind))
+                )
+        elif mem_mode in ["internal_decoupled", "external", "external_mem"]:
             npy_in = "%s/input_1.npy" % code_gen_dir
             num_reps = int(np.prod(self.get_nodeattr("numInputVectors")))
             # stream type deduced from in1_V declaration
@@ -215,6 +224,10 @@ class MVAU_hls(MVAU, HLSBackend):
                 "for(unsigned rep = 0; rep < %d; rep++) "
                 'npy2tensorstream<%s>("%s", in1_V);' % (num_reps, npy_type, npy_in)
             )
+
+    def timeout_value(self):
+        """Offset the timeout in case mem_mode = dynamic."""
+        self.code_gen_dict["$TIMEOUT_VALUE$"] = [str(self.get_exp_cycles() + 1000)]
 
     def strm_decl(self):
         mem_mode = self.get_nodeattr("mem_mode")
@@ -401,7 +414,9 @@ class MVAU_hls(MVAU, HLSBackend):
                 )
 
             if in_ind == 1:
-                if mem_mode in ["dynamic", "external", "internal_decoupled", "external_mem"]:
+                if mem_mode == "dynamic":
+                    self.make_dynamic_weight_files(context[inputs], code_gen_dir)
+                elif mem_mode in ["external", "internal_decoupled", "external_mem"]:
                     reshaped_input = context[inputs].reshape(-1, context[inputs].shape[-1])
                     self.make_weight_file(
                         reshaped_input, "decoupled_npy", "{}/input_1.npy".format(code_gen_dir)
@@ -436,11 +451,28 @@ class MVAU_hls(MVAU, HLSBackend):
                 if export_wdt == DataType["BIPOLAR"]:
                     export_wdt = DataType["BINARY"]
 
-                wei = npy_to_rtlsim_input("{}/input_1.npy".format(code_gen_dir), export_wdt, wnbits)
-                num_w_reps = np.prod(self.get_nodeattr("numInputVectors"))
+                if mem_mode == "dynamic":
+                    # same replay order as the cppsim weight stream: each
+                    # matrix in turn, held for n_reps input vectors
+                    n_mats, n_reps = self.get_dynamic_weight_split()
+                    wei = []
+                    for mat_ind in range(n_mats):
+                        wei += (
+                            npy_to_rtlsim_input(
+                                self.dynamic_weight_file_name(code_gen_dir, mat_ind),
+                                export_wdt,
+                                wnbits,
+                            )
+                            * n_reps
+                        )
+                else:
+                    wei = npy_to_rtlsim_input(
+                        "{}/input_1.npy".format(code_gen_dir), export_wdt, wnbits
+                    )
+                    wei = wei * int(np.prod(self.get_nodeattr("numInputVectors")))
 
                 io_dict = {
-                    "inputs": {"in0": inp, "in1": wei * num_w_reps},
+                    "inputs": {"in0": inp, "in1": wei},
                     "outputs": {"out0": []},
                 }
             else:

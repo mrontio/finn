@@ -108,7 +108,10 @@ class MVAU_rtl(MVAU, RTLBackend):
                     )
 
                 if in_ind == 1:
-                    if mem_mode in ["dynamic", "external"]:
+                    if mem_mode == "dynamic":
+                        # one file per (MW x MH) matrix, as in MVAU_hls
+                        self.make_dynamic_weight_files(context[inputs], code_gen_dir)
+                    elif mem_mode == "external":
                         reshaped_input = context[inputs].reshape(-1, context[inputs].shape[-1])
                         self.make_weight_file(
                             reshaped_input, "decoupled_npy", "{}/input_1.npy".format(code_gen_dir)
@@ -124,11 +127,31 @@ class MVAU_rtl(MVAU, RTLBackend):
                     wnbits = wnbits * self.get_nodeattr("SIMD")
                 export_wdt = self.get_input_datatype(1)
 
-                wei = npy_to_rtlsim_input("{}/input_1.npy".format(code_gen_dir), export_wdt, wnbits)
-                num_w_reps = np.prod(self.get_nodeattr("numInputVectors"))
-                num_w_reps = num_w_reps // self.get_nodeattr("TH")
+                if mem_mode == "dynamic":
+                    # each matrix in turn, held for its own share of the input
+                    # vectors; with a single matrix this is the old
+                    # prod(numInputVectors) // TH exactly
+                    n_mats, n_reps = self.get_dynamic_weight_split()
+                    n_reps = n_reps // self.get_nodeattr("TH")
+                    wei = []
+                    for mat_ind in range(n_mats):
+                        wei += (
+                            npy_to_rtlsim_input(
+                                self.dynamic_weight_file_name(code_gen_dir, mat_ind),
+                                export_wdt,
+                                wnbits,
+                            )
+                            * n_reps
+                        )
+                else:
+                    wei = npy_to_rtlsim_input(
+                        "{}/input_1.npy".format(code_gen_dir), export_wdt, wnbits
+                    )
+                    num_w_reps = np.prod(self.get_nodeattr("numInputVectors"))
+                    num_w_reps = num_w_reps // self.get_nodeattr("TH")
+                    wei = wei * num_w_reps
                 io_dict = {
-                    "inputs": {"in0": inp, "in1": wei * num_w_reps},
+                    "inputs": {"in0": inp, "in1": wei},
                     "outputs": {"out0": []},
                 }
             else:
