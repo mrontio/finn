@@ -61,25 +61,13 @@ def _utilisation(totals: Mapping[str, Any]) -> Utilisation:
     )
 
 
-#: The layer that makes a partition part of the interface rather than part of
-#: the accelerator. FINN gives each IODMA a dataflow partition of its own and
-#: puts the width converter that feeds it in there too, so the whole partition
-#: goes, not just the instance named here.
+#: Remove interface layers (e.g. IODMA) from 'top' design
+#: when calculating utilisation.
 INTERFACE_LAYERS = ("IODMA",)
 
 _PARTITION = re.compile(r"(StreamingDataflowPartition_\d+)_")
-
-
 def _accelerator(resources: Mapping[str, Any]) -> dict[str, int]:
-    """Sum the instances the accelerator is made of, per resource.
-
-    ``(top)`` is the whole synthesised design: the accelerator, but also the
-    DMA engines, the AXI interconnect and the processing-system wrapper around
-    it. ``estimate_layer_resources`` models only the layers FINN generated, so
-    reading ``(top)`` compared a design against an estimate of a part of it,
-    and no model could meet the hypothesis. tfc-w1a1 estimates 1969 LUT and
-    synthesises 1284 across its compute partition -- but 8412 at the top.
-    """
+    """Sum the instances the accelerator is made of, per resource. """
     partitions: dict[str, list[str]] = {}
     for instance in resources:
         if instance == "(top)":
