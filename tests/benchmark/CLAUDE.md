@@ -72,6 +72,7 @@ data StepInjection = StepInjection
 newtype StitchedIPDir  = StitchedIPDir  FilePath
 newtype BitfilePath    = BitfilePath    FilePath
 newtype ShellBitstream = ShellBitstream FilePath
+newtype HwHandoff      = HwHandoff      FilePath
 newtype RuntimeDir     = RuntimeDir     FilePath
 newtype XferConfig     = XferConfig     FilePath
 newtype ReferenceDir   = ReferenceDir   FilePath
@@ -90,6 +91,7 @@ data Artifact =
   | StitchedIP
   | Bitfile
   | DeploymentBitstream
+  | DeploymentHandoff
   | DeploymentRuntime
   | DeploymentConfig
   | DeploymentReference
@@ -108,8 +110,14 @@ bitfile                    :: Manifest -> Stage BitfilePath
 deployment                 :: Manifest -> Stage Deployment
 
 -- Board Specification
-data Deployment = Deployment Board ShellBitstream RuntimeDir XferConfig ReferenceDir
-data HostConfig = HostConfig PciBus QueueMax
+-- Two cards, two shapes. The V80's compiled bindings are configured by an
+-- xfer config; the VCK190's PYNQ driver reads the overlay out of the handoff
+-- beside the PDI, and runs on the card's own APU -- so there is no bus to name.
+data DeploymentContents =
+    V80Contents  ShellBitstream RuntimeDir XferConfig ReferenceDir
+  | PynqContents ShellBitstream HwHandoff  RuntimeDir ReferenceDir
+data Deployment = Deployment Board DeploymentContents
+data HostConfig = V80Host PciBus QueueMax | PynqHost
 data BatchSize = Int
 data BoardBackend = BoardBackend
                     { boardName    :: String
@@ -178,9 +186,18 @@ compareBoard :: AnalyticResult -> SimulationResult -> HardwareResult -> BoardRes
   five paths. The layout inside it is fixed and `_deployment` checks it, so
   there is nothing a caller can get wrong by passing the pieces apart.
 - `BoardBackend` is a module named lazily (`BACKENDS = {"V80":
-  "boards.v80.execute"}`), not a record of functions. A record would have to be
-  constructed at import time, and `shellBuild` imports FINN — which the card
-  does not have. `backendFor` returns the module path; `boardName` is its key.
+  "boards.v80.execute", "VCK190": "boards.vck190.execute"}`), not a record of
+  functions. A record would have to be constructed at import time, and
+  `shellBuild` imports FINN — which the card does not have. `backendFor`
+  returns the module path; `boardName` is its key. `shellBuild` is likewise not
+  a field: it is a pair of `Step`s a spec injects after
+  `Phase.GENERATE_OUTPUTS` (`boards/vck190/build.py`, `bert/custom_steps.py`),
+  because the shell is built inside FINN's own pipeline and not after it.
+- `DeploymentContents` is a per-board tuple of required paths
+  (`lib/result.py: DEPLOYMENT_CONTENTS`) checked against the one directory,
+  not a sum type that is constructed. `host_for` reads the board out of
+  `package.json` and picks the `HostConfig` constructor, so the operator does
+  not have to.
 - `runPackage` takes the *extracted* package, not the `BoardPackage` itself. The
   board runtime is a C extension and `zipimport` will not load one out of an
   archive, so `__main__.py` unpacks before it calls.

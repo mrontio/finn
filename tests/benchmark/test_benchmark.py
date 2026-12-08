@@ -16,11 +16,11 @@ import importlib
 import numpy as np
 import os
 import zipfile
-from boards.v80.execute import _cycles, _xfer_config
+from boards.v80.execute import _xfer_config
 from lib.board import (
     BACKENDS,
     Deployment,
-    HostConfig,
+    V80Host,
     backend_for,
     compare_board,
     package_board,
@@ -49,11 +49,12 @@ from lib.report import (
     Stage,
     StageFailed,
     Utilisation,
+    counted_cycles,
     differing_frames,
     dump_results,
     load_results,
 )
-from lib.result import _accelerator
+from lib.result import _accelerator, _deployment
 from lib.steps import (
     REFERENCE_ANCHOR,
     STEP_OWNER,
@@ -361,6 +362,19 @@ def _deployment_tree(root) -> Deployment:
     )
 
 
+def _vck190_deployment_tree(root) -> Deployment:
+    """What ``boards.vck190.build`` stages: a PL PDI, its handoff and the driver."""
+    for part in ("bitstreams", "python", "reference", "logs"):
+        (root / "deployment" / part).mkdir(parents=True)
+    (root / "deployment" / "bitstreams" / "finn-accel.pdi").write_bytes(b"pdi")
+    (root / "deployment" / "bitstreams" / "finn-accel.hwh").write_text("<hwh/>")
+    (root / "deployment" / "python" / "driver.py").write_text("io_shape_dict = {}\n")
+    (root / "deployment" / "logs" / "vivado.log").write_text("x" * 1000)
+    return Deployment(
+        name="model", board="VCK190", directory=str(root / "deployment"), clock_period_ns=5.0
+    )
+
+
 def test_the_package_holds_everything_the_card_needs(tmp_path):
     """The card has no FINN, no build directory and no copy of this suite."""
     package = package_board(
@@ -377,6 +391,42 @@ def test_the_package_holds_everything_the_card_needs(tmp_path):
     assert not any(name.startswith("deployment/logs/") for name in names)
     # the staging directory is not left behind in the deployment it was zipped from
     assert not os.path.exists(os.path.join(str(tmp_path / "deployment"), "results"))
+
+
+def test_the_vck190_package_carries_its_own_backend(tmp_path):
+    """A different card, a different runtime: PYNQ reads the overlay off the handoff."""
+    package = package_board(
+        _vck190_deployment_tree(tmp_path),
+        _analytic_result(),
+        _simulation_result(),
+        _hardware_result(),
+    )
+    with zipfile.ZipFile(package.path) as archive:
+        names = set(archive.namelist())
+
+    assert "boards/vck190/execute.py" in names
+    assert "boards/v80/execute.py" not in names
+    assert {
+        "deployment/bitstreams/finn-accel.pdi",
+        "deployment/bitstreams/finn-accel.hwh",
+    } <= names
+
+
+@pytest.mark.parametrize(
+    "tree,board", [(_deployment_tree, "V80"), (_vck190_deployment_tree, "VCK190")]
+)
+def test_a_deployment_is_checked_against_its_own_board(tmp_path, tree, board):
+    """Each backend owes different pieces, so each is checked for its own."""
+    tree(tmp_path)
+    assert _deployment(str(tmp_path), board) == str(tmp_path / "deployment")
+    other = "VCK190" if board == "V80" else "V80"
+    with pytest.raises(FileNotFoundError):
+        _deployment(str(tmp_path), other)
+
+
+def test_a_board_with_no_declared_layout_is_not_read(tmp_path):
+    with pytest.raises(ValueError):
+        _deployment(str(tmp_path), "Pynq-Z1")
 
 
 def _spec(board: str) -> BenchmarkSpec:
@@ -452,21 +502,21 @@ def test_the_board_must_compute_what_rtlsim_computed():
 def test_the_cards_counters_read_back_as_cycles():
     """``latency + (N-1) * steady`` is how every other result reads, so it is how
     the CSRs are read too -- the hypothesis compares the steady states."""
-    cycles = _cycles(1000, [400, 200, 200, 200])
+    cycles = counted_cycles(1000, [400, 200, 200, 200])
     assert cycles.total == 1000
     assert cycles.steady_state == 200
     assert cycles.latency == 1000 - 3 * 200
     # one frame is all fill, and the interval is the only measurement there is
-    assert _cycles(400, [400]) == Cycles(total=400, latency=400, steady_state=400)
+    assert counted_cycles(400, [400]) == Cycles(total=400, latency=400, steady_state=400)
     with pytest.raises(ValueError):
-        _cycles(400, [])
+        counted_cycles(400, [])
 
 
 def test_the_package_re_points_the_shells_config(tmp_path):
     """The shell names the card it was built beside, and bakes in a path."""
     source = tmp_path / "xfer_config.txt"
     source.write_text("pci_bus=e2\npci_device=00\nfunction=1\nmode=mm\nq_range=0:0\n")
-    rewritten = _xfer_config(str(source), HostConfig(pci_bus="21", queue_max=100))
+    rewritten = _xfer_config(str(source), V80Host(pci_bus="21", queue_max=100))
     assert "pci_bus=21\n" in rewritten
     assert "pci_bus=e2" not in rewritten
     assert rewritten.splitlines()[1:] == source.read_text().splitlines()[1:]

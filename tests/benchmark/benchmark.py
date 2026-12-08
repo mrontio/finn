@@ -175,7 +175,7 @@ def _package(
     deployment = Deployment(
         name=spec.name,
         board=device.board,
-        directory=_deployment(output_dir),
+        directory=_deployment(output_dir, device.board),
         clock_period_ns=device.clock_period_ns,
     )
     return package_board(

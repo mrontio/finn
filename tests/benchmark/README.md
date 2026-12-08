@@ -34,6 +34,7 @@ tests/benchmark/
     util.py                # the helpers a model directory reaches for
   boards/<board>/          # a board whose shell flow is its own
     execute.py             # runs the bitstream on the card; imported there, not here
+    build.py               # the shell build steps a spec for this board injects
     shell/                 # the shell sources the build steps compile
   models/                  # ONNX models (fetched by download_models.sh)
   <model>/

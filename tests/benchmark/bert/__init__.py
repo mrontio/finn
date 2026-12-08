@@ -14,15 +14,16 @@ blueprint's ``at_start`` steps go before the prepare phase, its BERT-specific
 streamlining stands in for the optimise-model phase, and its ``finn_config``
 block is what the :class:`~lib.config.Config` here says.
 
-Two of them: :data:`SPEC` on a VCK190, and :data:`V80_SPEC`, which adds the
-blueprint's ``at_end`` steps -- the AMD proprietary V80 shell -- and so is the
-one that ends at a board package.
+Two of them: :data:`SPEC` on a VCK190, and :data:`V80_SPEC`, which swaps the
+blueprint's ``at_end`` steps -- the AMD proprietary V80 shell -- in for the
+Versal ones. Both end at a board package.
 
 The ONNX model is **not** committed. Copy a quantized BERT export to
 :data:`MODEL`; until then every hypothesis about this model skips.
 """
 
 import numpy as np
+from boards.vck190 import build as vck190_build
 from lib.config import MLO, N_INPUTS, Config, Device
 from lib.steps import Phase, Step, StepInjection
 from lib.util import suite_dir
@@ -59,6 +60,14 @@ STREAMLINING = Step("step_bert_streamlining", _streamline)
 STAGE_REFERENCE_IO = Step("step_stage_reference_io", custom_steps.step_stage_reference_io)
 V80_HW_BUILD = Step("step_v80_hw_build", custom_steps.step_v80_hw_build)
 V80_SW_BUILD = Step("step_v80_sw_build", custom_steps.step_v80_sw_build)
+
+#: The VCK190's equivalent pair, which belong to the card rather than to BERT
+#: and so live under ``boards/vck190`` -- any spec targeting a VCK190 injects
+#: the same two. They rebuild FINN's own Versal overlay with a cycle counter in
+#: it, because ``SimulationPredictsBoard`` compares cycles per frame and the
+#: stock PYNQ driver only has a wall clock.
+VCK190_HW_BUILD = vck190_build.HW_BUILD
+VCK190_SW_BUILD = vck190_build.SW_BUILD
 
 # ---------------------------------------------------------------------------
 # MLO loop-rolling markers -- off for the 1-layer BERT, which has nothing to
@@ -119,15 +128,19 @@ SPEC = BenchmarkSpec(
         target_fps=100,
         # VCK190 is DDR-only (not in hbm_boards), so the FINNLoop mem_type
         # auto-resolves to "DDR"; the Versal flow reads its golden reference
-        # shell from $FINN_VERSAL_GOLDEN_DIR.
+        # shell from deps/pynq_golden/vck190, which the container entrypoint
+        # builds there when FINN_VCK190_GOLDEN=1.
         device=Device(board="VCK190", clock_period_ns=5.0),
         mlo=None,  # see LOOP_BODY above for the multi-layer case
         verification=VERIFICATION,
     ),
-    injection=StepInjection(**_BERT),
+    injection=StepInjection(
+        **_BERT,
+        after={Phase.GENERATE_OUTPUTS: (VCK190_HW_BUILD, VCK190_SW_BUILD)},
+    ),
 )
 
-#: The same network on the V80, which is the one board the suite can package for.
+#: The same network on the V80.
 #:
 #: A second spec rather than a flag on the first: the shell build is another
 #: Vivado run on top of the one FINN already does, and the four build hypotheses

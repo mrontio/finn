@@ -149,27 +149,42 @@ def _hardware(output_dir: str) -> HardwareResult:
     )
 
 
-#: What a board backend's shell build leaves behind, relative to the deployment
-#: directory. Named here so a half-finished shell build fails by saying which
-#: piece is missing, rather than producing a package that dies on the card.
-DEPLOYMENT_CONTENTS = (
-    "bitstreams",
-    "python",
-    os.path.join("config", "xfer_config.txt"),
-    "reference",
-)
+#: What each board backend's shell build leaves behind, relative to the
+#: deployment directory. Named here so a half-finished shell build fails by
+#: saying which piece is missing, rather than producing a package that dies on
+#: the card. Per board, because the two runtimes need different things: the
+#: V80's compiled bindings are configured by ``xfer_config.txt``, where the
+#: VCK190's PYNQ driver reads the overlay out of the handoff beside the PDI.
+DEPLOYMENT_CONTENTS = {
+    "V80": (
+        "bitstreams",
+        "python",
+        os.path.join("config", "xfer_config.txt"),
+        "reference",
+    ),
+    "VCK190": (
+        os.path.join("bitstreams", "finn-accel.pdi"),
+        os.path.join("bitstreams", "finn-accel.hwh"),
+        "python",
+        "reference",
+    ),
+}
 
 
-def _deployment(output_dir: str) -> str:
-    """The directory a board backend staged its artifacts into.
+def _deployment(output_dir: str, board: str) -> str:
+    """The directory ``board``'s backend staged its artifacts into.
 
     ``deployment``, not ``deploy``: FINN's own ``step_deployment_package``
     writes the latter -- a bitfile and a PYNQ driver -- and a board with a shell
     of its own has no use for either.
     """
+    if board not in DEPLOYMENT_CONTENTS:
+        raise ValueError("no deployment layout is declared for %s" % board)
     directory = os.path.join(output_dir, "deployment")
     missing = [
-        part for part in DEPLOYMENT_CONTENTS if not os.path.exists(os.path.join(directory, part))
+        part
+        for part in DEPLOYMENT_CONTENTS[board]
+        if not os.path.exists(os.path.join(directory, part))
     ]
     if missing:
         raise FileNotFoundError("%s holds no %s" % (directory, ", ".join(missing)))

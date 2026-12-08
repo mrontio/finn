@@ -20,7 +20,7 @@ import numpy as np
 import os
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Generic, TypeVar
+from typing import Generic, Sequence, TypeVar
 
 # --- result atoms ----------------------------------------------------------
 
@@ -39,6 +39,31 @@ class Cycles:
     total: int
     latency: int
     steady_state: int
+
+
+def counted_cycles(total: int, intervals: Sequence[int]) -> Cycles:
+    """A shell's cycle counters as the same :class:`Cycles` the rest are read as.
+
+    Both board backends count the same two things, because the VCK190's counter
+    was built to reproduce the V80's: one register counts the whole run, and a
+    FIFO holds the per-frame intervals, popped once per frame. Everything after
+    the first frame is pipeline-full, so the steady state is the mean of
+    ``intervals[1:]`` -- the same quantity ``lib.result._simulation`` divides
+    out of its span, and the inverse of ``_analytic``'s ``latency + (N-1) *
+    steady``. What is left of the run once those are subtracted is the fill,
+    which is the latency. One frame has no steady state to average over, so the
+    single interval is both.
+    """
+    if not intervals:
+        raise ValueError("the card returned no per-frame intervals")
+    if len(intervals) == 1:
+        return Cycles(total=total, latency=total, steady_state=intervals[0])
+    tail = sum(intervals[1:])
+    return Cycles(
+        total=total,
+        latency=total - tail,
+        steady_state=round(tail / (len(intervals) - 1)),
+    )
 
 
 #: The frames one verification step produced, in order. An alias rather than a

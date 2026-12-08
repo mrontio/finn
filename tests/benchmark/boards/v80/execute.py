@@ -18,36 +18,12 @@ naturally hold import FINN, which the card does not have.
 import numpy as np
 import os
 import sys
-from typing import Sequence
 
-from lib.board import BatchSize, HostConfig
-from lib.report import BoardResult, Cycles
-
-def _cycles(total: int, intervals: Sequence[int]) -> Cycles:
-    """The CSR counters as the same :class:`~lib.report.Cycles` the rest are read as.
-
-    ``PERF_LAT_REG`` counts the whole run; ``PERF_INT_REG`` is a FIFO of
-    per-frame intervals, popped once per frame. Everything after the first
-    frame is pipeline-full, so the steady state is the mean of
-    ``intervals[1:]`` -- the same quantity ``lib.result._simulation`` divides
-    out of its span, and the inverse of ``_analytic``'s ``latency + (N-1) *
-    steady``. What is left of the run once those are subtracted is the fill,
-    which is the latency. One frame has no steady state to average over, so the
-    single interval is both.
-    """
-    if not intervals:
-        raise ValueError("the card returned no per-frame intervals")
-    if len(intervals) == 1:
-        return Cycles(total=total, latency=total, steady_state=intervals[0])
-    tail = sum(intervals[1:])
-    return Cycles(
-        total=total,
-        latency=total - tail,
-        steady_state=round(tail / (len(intervals) - 1)),
-    )
+from lib.board import BatchSize, V80Host
+from lib.report import BoardResult, counted_cycles
 
 
-def _xfer_config(source: str, host: HostConfig) -> str:
+def _xfer_config(source: str, host: V80Host) -> str:
     """``xfer_config.txt`` with the operator's bus substituted, and nothing else.
 
     The shell bakes the config's path in at compile time, pointing at the build
@@ -106,7 +82,7 @@ def _weights(reference: str, runtime) -> list | None:
     ]
 
 
-def execute(deployment: str, host: HostConfig, batch_size: BatchSize) -> BoardResult:
+def execute(deployment: str, host: V80Host, batch_size: BatchSize) -> BoardResult:
     """Open the card, run ``batch_size`` frames, and read the counters back."""
     config = os.path.join(os.path.dirname(deployment), "xfer_config.txt")
     with open(config, "w") as out:
@@ -136,6 +112,6 @@ def execute(deployment: str, host: HostConfig, batch_size: BatchSize) -> BoardRe
     outputs = operator.forward(batch_size, frames)
     latency, intervals = operator.perf()
     return BoardResult(
-        cycles=_cycles(latency, intervals),
+        cycles=counted_cycles(latency, intervals),
         outputs=tuple(outputs.detach().cpu().numpy()),
     )

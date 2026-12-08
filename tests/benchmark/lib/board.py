@@ -64,12 +64,28 @@ class Deployment:
 
 
 @dataclass(frozen=True)
-class HostConfig:
+class V80Host:
     """Which card, and how deep its queue."""
 
     pci_bus: str  # "e2", as the shell's xfer_config.txt has it
     queue_max: int
 
+
+@dataclass(frozen=True)
+class PynqHost:
+    """Nothing: on a Versal the card *is* the host.
+
+    PYNQ runs on the device's own APU and resolves the overlay out of the
+    ``.hwh`` beside the PDI, so there is no bus to name and no queue to size.
+    An empty constructor rather than reusing :class:`V80Host` with ignored
+    fields -- a package carried to a VCK190 has nothing to get wrong.
+    """
+
+
+#: What the machine holding the card has to be told about it. A sum, because
+#: the two cards are attached differently and neither one's answer is a
+#: degenerate case of the other's.
+HostConfig = V80Host | PynqHost
 
 BatchSize = int
 
@@ -89,7 +105,10 @@ class BoardReport:
 #: A module rather than a record of functions: ``execute`` is the only member
 #: anything on the card calls, and naming it lazily is what keeps the build
 #: steps -- which import FINN -- out of the package.
-BACKENDS = {"V80": "boards.v80.execute"}
+BACKENDS = {
+    "V80": "boards.v80.execute",
+    "VCK190": "boards.vck190.execute",
+}
 
 
 def backend_for(board: str) -> str | None:
@@ -180,6 +199,24 @@ def package_board(
 # --- what the card does with it --------------------------------------------
 
 
+def package_json(root: str) -> dict:
+    """What :func:`package_board` wrote about the build this package came from."""
+    with open(os.path.join(root, "package.json")) as source:
+        return json.load(source)
+
+
+def host_for(root: str, pci_bus: str, queue_max: int) -> HostConfig:
+    """The host configuration the packaged board's backend expects.
+
+    Read off the package rather than asked for on the command line: whoever
+    carries a zip to a card should not have to know which of the two kinds of
+    attachment it was built for, and the V80 arguments are meaningless to a
+    VCK190, whose PYNQ runtime runs on the card's own APU.
+    """
+    board = package_json(root)["board"]
+    return V80Host(pci_bus=pci_bus, queue_max=queue_max) if board == "V80" else PynqHost()
+
+
 def compare_board(
     analytic: AnalyticResult,
     simulation: SimulationResult,
@@ -236,8 +273,7 @@ def run_package(root: str, host: HostConfig, batch_size: BatchSize) -> BoardRepo
     ``root`` is the *extracted* package, not the zip: ``v80_rt`` is a C
     extension and ``zipimport`` will not load one out of an archive.
     """
-    with open(os.path.join(root, "package.json")) as source:
-        package = json.load(source)
+    package = package_json(root)
     analytic, simulation, hardware = load_results(os.path.join(root, RESULTS_DIR))
     backend = importlib.import_module(package["backend"])
     board = backend.execute(os.path.join(root, "deployment"), host, batch_size)

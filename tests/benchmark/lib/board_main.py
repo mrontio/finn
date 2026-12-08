@@ -49,18 +49,22 @@ def main(argv: list[str] | None = None) -> int:
     sys.path.insert(0, root)
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--pci-bus", default="e2", help="the card's bus, in hex (default: e2)")
-    parser.add_argument("--queue-max", type=int, default=100, help="qdma qmax (default: 100)")
+    parser.add_argument(
+        "--pci-bus", default="e2", help="V80 only: the card's bus, in hex (default: e2)"
+    )
+    parser.add_argument(
+        "--queue-max", type=int, default=100, help="V80 only: qdma qmax (default: 100)"
+    )
     parser.add_argument("--batch-size", type=int, help="default: the frames in reference/")
     parser.add_argument("--report", default="board_report.json")
     args = parser.parse_args(argv)
 
-    from lib.board import HostConfig, run_package
+    from lib.board import host_for, run_package
     from lib.report import Agreed
 
     report = run_package(
         root,
-        HostConfig(pci_bus=args.pci_bus, queue_max=args.queue_max),
+        host_for(root, args.pci_bus, args.queue_max),
         args.batch_size if args.batch_size is not None else _frames(root),
     )
 
