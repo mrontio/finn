@@ -102,6 +102,8 @@ class SetFolding(Transformation):
     * first increases SIMD while weight stream width per PE is <= mvau_wwidth_max
       (configurable in the SetFolding initializer, defaults to 36)
     * then increases PE until the target is met or max PE reached
+    * for the HLS backend, SIMD starts at the smallest divisor of MW keeping the
+      fold SF = MW / SIMD at 1024 or below, which is what HLS synthesis requires
 
     When folding depthwise convolutions ("VVAU"/VectorVectorActivation):
 
@@ -177,22 +179,35 @@ class SetFolding(Transformation):
             if op_type in ["MVAU_hls", "MVAU_rtl"]:
                 max_simd = node_inst.get_nodeattr("MW")
                 max_pe = node_inst.get_nodeattr("MH")
+                # HLS synthesis cannot fold deeper than SF = MW / SIMD = 1024
+                # (asserted in MVAU_hls.defines at ipgen), so the sweep starts at
+                # that floor rather than at SIMD=1 -- otherwise a loose target is
+                # met by a SIMD the backend rejects hours later. The RTL backend
+                # has no such limit.
+                wdt_bits = node_inst.get_input_datatype(1).bitwidth()
+                min_simd = math.ceil(max_simd / 1024) if op_type == "MVAU_hls" else 1
+                simd_vals = [val for val in divisors(max_simd) if val >= min_simd]
+                if min_simd > 1 and wdt_bits * simd_vals[0] > self.mvau_wwidth_max:
+                    warnings.warn(
+                        "Node %s needs SIMD >= %d for HLS synthesis, so its weight "
+                        "stream is %d bits wide against an mvau_wwidth_max of %d."
+                        % (node.name, simd_vals[0], wdt_bits * simd_vals[0], self.mvau_wwidth_max)
+                    )
                 node_inst.set_nodeattr("PE", 1)
-                node_inst.set_nodeattr("SIMD", 1)
+                # seed with the first legal value: the revert below reads the
+                # previous SIMD off the node, and must not land under the floor
+                node_inst.set_nodeattr("SIMD", simd_vals[0])
                 # increase SIMD until either we meet
                 # the target or weight stream becomes
                 # too wide
-                for simd_val in divisors(max_simd):
+                for simd_val in simd_vals:
                     prev_simd_val = node_inst.get_nodeattr("SIMD")
                     node_inst.set_nodeattr("SIMD", simd_val)
                     cyc = node_inst.get_exp_cycles()
                     if cyc < self.target_cycles_per_frame:
                         # finish if target met
                         break
-                    if (
-                        node_inst.get_input_datatype(1).bitwidth() * node_inst.get_nodeattr("SIMD")
-                        > self.mvau_wwidth_max
-                    ):
+                    if wdt_bits * simd_val > self.mvau_wwidth_max:
                         # revert if we've gone above width threshold
                         node_inst.set_nodeattr("SIMD", prev_simd_val)
                         break
