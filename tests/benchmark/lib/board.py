@@ -1,0 +1,244 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""The zip: what the build sends, and what the card does with it.
+
+``benchmark`` ends at a :class:`BoardPackage`. The machine holding the card has
+no FINN, no build directory and no copy of this suite, so everything the two
+board hypotheses need travels inside the archive: the bitstream, the runtime
+that executes it, the frames to push through it, and the three results in
+``results/`` that say what it should have done.
+
+Nothing carries a :class:`~lib.report.BoardResult` back. The card's report is
+its own output, which is why :func:`run_package` is reachable only from the
+``__main__.py`` staged into the package and never from :mod:`benchmark`.
+
+Like :mod:`lib.report`, and for the same reason, nothing here imports FINN.
+"""
+
+import importlib
+import json
+import os
+import shutil
+import zipfile
+from dataclasses import dataclass
+
+from .report import (
+    HARDWARE_TOL,
+    RESULTS_DIR,
+    Agreed,
+    AnalyticResult,
+    BoardHypothesis,
+    BoardResult,
+    BoardSemanticConservation,
+    HardwareResult,
+    Outcome,
+    Produced,
+    Refuted,
+    SimulationPredictsBoard,
+    SimulationResult,
+    Verdict,
+    differing_frames,
+    drift,
+    dump_results,
+    load_results,
+    within,
+)
+
+# --- the two machines ------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Deployment:
+    """Where a board backend's build step left its artifacts, and whose they are.
+
+    One directory rather than the five paths the type specification names: the
+    layout inside it is fixed and :func:`lib.result._deployment` checks it, so
+    there is nothing for a caller to get wrong by passing the pieces apart.
+    """
+
+    name: str
+    board: str
+    directory: str
+    clock_period_ns: float
+
+
+@dataclass(frozen=True)
+class HostConfig:
+    """Which card, and how deep its queue."""
+
+    pci_bus: str  # "e2", as the shell's xfer_config.txt has it
+    queue_max: int
+
+
+BatchSize = int
+
+
+@dataclass(frozen=True)
+class BoardPackage:
+    path: str
+
+
+@dataclass(frozen=True)
+class BoardReport:
+    result: BoardResult
+    verdicts: list[Verdict[BoardHypothesis]]
+
+
+#: The board whose shell flow is its own, and the module that drives its card.
+#: A module rather than a record of functions: ``execute`` is the only member
+#: anything on the card calls, and naming it lazily is what keeps the build
+#: steps -- which import FINN -- out of the package.
+BACKENDS = {"V80": "boards.v80.execute"}
+
+
+def backend_for(board: str) -> str | None:
+    """``None`` where FINN's own shell flow is the whole story."""
+    return BACKENDS.get(board)
+
+
+# --- what the build sends --------------------------------------------------
+
+#: Staged into the archive beside the deployment, so the card can read a result
+#: and reach a verdict without this suite being installed.
+HARNESS = (
+    os.path.join("lib", "__init__.py"),
+    os.path.join("lib", "report.py"),
+    os.path.join("lib", "board.py"),
+)
+
+#: Build-machine diagnostics. Nothing on the card reads them and they are
+#: megabytes of Vivado reports; no dead bytes, for the same reason as no dead
+#: code.
+NOT_PACKAGED = ("logs", "reports")
+
+_SUITE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _stage_tree(archive: zipfile.ZipFile, source: str, prefix: str) -> None:
+    for root, directories, files in os.walk(source):
+        directories.sort()
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            archive.write(path, os.path.join(prefix, os.path.relpath(path, source)))
+
+
+def package_board(
+    deployment: Deployment,
+    analytic: AnalyticResult,
+    simulation: SimulationResult,
+    hardware: HardwareResult,
+) -> BoardPackage:
+    """Zip the deployment and the three results it is to be judged against.
+
+    The archive lands beside the deployment, which is under ``FINN_BUILD_DIR``
+    and will not outlive the build host's scratch -- copy it somewhere durable
+    before the directory is swept.
+    """
+    backend = backend_for(deployment.board)
+    if backend is None:
+        raise ValueError("no board backend for %s" % deployment.board)
+
+    results = os.path.join(deployment.directory, RESULTS_DIR)
+    dump_results(results, analytic, simulation, hardware)
+
+    path = os.path.join(os.path.dirname(deployment.directory), "%s.zip" % deployment.name)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(os.path.join(_SUITE, "lib", "board_main.py"), "__main__.py")
+        for part in HARNESS:
+            archive.write(os.path.join(_SUITE, part), part)
+        archive.write(
+            os.path.join(_SUITE, *backend.split(".")) + ".py",
+            os.path.join(*backend.split(".")) + ".py",
+        )
+        archive.writestr(
+            "package.json",
+            json.dumps(
+                {
+                    "name": deployment.name,
+                    "board": deployment.board,
+                    "backend": backend,
+                    "clock_period_ns": deployment.clock_period_ns,
+                },
+                indent=2,
+            ),
+        )
+        _stage_tree(archive, results, RESULTS_DIR)
+        for entry in sorted(os.listdir(deployment.directory)):
+            if entry in NOT_PACKAGED or entry == RESULTS_DIR:
+                continue
+            source = os.path.join(deployment.directory, entry)
+            target = os.path.join("deployment", entry)
+            if os.path.isdir(source):
+                _stage_tree(archive, source, target)
+            else:
+                archive.write(source, target)
+    shutil.rmtree(results)
+    return BoardPackage(path)
+
+
+# --- what the card does with it --------------------------------------------
+
+
+def compare_board(
+    analytic: AnalyticResult,
+    simulation: SimulationResult,
+    hardware: HardwareResult,
+    board: BoardResult,
+) -> list[Verdict[BoardHypothesis]]:
+    """Two hypotheses about what the card did, one verdict each.
+
+    ``analytic`` is not compared against: the estimate's job was to predict the
+    simulation, and it was judged on that on the build machine. It travels so
+    the evidence can name what was expected end to end.
+
+    Both sides of the throughput claim are cycle counts, so
+    ``achieved_clock_mhz`` does not enter the comparison -- it is reported as
+    the fmax the design was signed off at. Converting either side to a
+    frequency would mix that out-of-context fmax with the clock the shell
+    actually implements, and be wrong in both directions.
+    """
+    measured, predicted = board.cycles.steady_state, simulation.cycles.steady_state
+    throughput = "simulated %d cycles/frame, measured %d (%s); estimated %d, fmax %.1f MHz" % (
+        predicted,
+        measured,
+        drift(measured, predicted),
+        analytic.cycles.steady_state,
+        hardware.achieved_clock_mhz,
+    )
+
+    differ = differing_frames(simulation.outputs, board.outputs)
+    if differ is None:
+        frames: Outcome = Refuted(
+            "%d rtlsim frames, %d from the board" % (len(simulation.outputs), len(board.outputs))
+        )
+    elif differ:
+        frames = Refuted("rtlsim and the board differ on frames %s" % differ)
+    else:
+        frames = Agreed("%d frames, rtlsim for rtlsim" % len(board.outputs))
+
+    return [
+        Verdict(
+            SimulationPredictsBoard(),
+            Produced(
+                Agreed(throughput)
+                if within(measured, predicted, HARDWARE_TOL)
+                else Refuted(throughput)
+            ),
+        ),
+        Verdict(BoardSemanticConservation(), Produced(frames)),
+    ]
+
+
+def run_package(root: str, host: HostConfig, batch_size: BatchSize) -> BoardReport:
+    """Run the extracted package on the card and judge what came back.
+
+    ``root`` is the *extracted* package, not the zip: ``v80_rt`` is a C
+    extension and ``zipimport`` will not load one out of an archive.
+    """
+    with open(os.path.join(root, "package.json")) as source:
+        package = json.load(source)
+    analytic, simulation, hardware = load_results(os.path.join(root, RESULTS_DIR))
+    backend = importlib.import_module(package["backend"])
+    board = backend.execute(os.path.join(root, "deployment"), host, batch_size)
+    return BoardReport(board, compare_board(analytic, simulation, hardware, board))

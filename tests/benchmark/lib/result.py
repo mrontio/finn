@@ -1,12 +1,17 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""What a finished build is worth, and how it is read back off disk.
+"""How a finished build is read back off disk.
 
-Three results: what FINN *claims* (:class:`AnalyticResult`), what it *simulates*
-(:class:`SimulationResult`) and what it *builds* (:class:`HardwareResult`). Each
-is read independently and arrives as a ``Produced`` or a ``Failed``, so a design
-that does not fit still reports the rest.
+Three results: what FINN *claims* (:class:`~lib.report.AnalyticResult`), what it
+*simulates* (:class:`~lib.report.SimulationResult`) and what it *builds*
+(:class:`~lib.report.HardwareResult`). Each is read independently and arrives as
+a ``Produced`` or a ``Failed``, so a design that does not fit still reports the
+rest.
+
+What those results *are* lives in :mod:`lib.report`, which the board package
+carries with it. This module is the half that needs a build directory, and so
+stays on the machine that has one.
 """
 
 import glob
@@ -14,83 +19,24 @@ import json
 import numpy as np
 import os
 import re
-from dataclasses import dataclass
-from typing import Any, Callable, Generic, Mapping, TypeVar
+from typing import Any, Callable, Mapping, TypeVar
 
 from finn.builder.build_dataflow_config import VerificationStepType
 
 from .config import CPPSIM, N_INPUTS, RTLSIM
-
-# --- result atoms ----------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Utilisation:
-    lut: int | None
-    ff: int | None
-    bram: int | None
-    uram: int | None
-    dsp: int | None
-
-
-@dataclass(frozen=True)
-class Cycles:
-    total: int
-    latency: int
-    steady_state: int
-
-
-#: The frames one verification step produced, in order. An alias rather than a
-#: wrapper, like :data:`~lib.config.VerificationInput` on the other side.
-Outputs = tuple[np.ndarray, ...]
-
-
-@dataclass(frozen=True)
-class BoardRun:
-    cycles: Cycles
-    outputs: Outputs
-
-
-# --- result types ----------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class AnalyticResult:
-    cycles: Cycles
-    utilisation: Utilisation
-    outputs: Outputs
-
-
-@dataclass(frozen=True)
-class SimulationResult:
-    cycles: Cycles
-    outputs: Outputs
-
-
-@dataclass(frozen=True)
-class HardwareResult:
-    utilisation: Utilisation
-    achieved_clock_mhz: float
-    board: BoardRun | None
-
+from .report import (
+    AnalyticResult,
+    Cycles,
+    Failed,
+    HardwareResult,
+    Outputs,
+    Produced,
+    SimulationResult,
+    Stage,
+    Utilisation,
+)
 
 T = TypeVar("T")
-
-
-@dataclass(frozen=True)
-class Produced(Generic[T]):
-    value: T
-
-
-@dataclass(frozen=True)
-class Failed:
-    reason: str
-
-
-Stage = Produced[T] | Failed
-
-
-# --- reading the build back ------------------------------------------------
 
 
 def _load(path: str) -> Any:
@@ -200,9 +146,34 @@ def _hardware(output_dir: str) -> HardwareResult:
     return HardwareResult(
         utilisation=_utilisation(_accelerator(resources)),
         achieved_clock_mhz=float(timing["fmax_mhz"]),
-        # FINN builds a deployment package and stops; nothing runs it yet.
-        board=None,
     )
+
+
+#: What a board backend's shell build leaves behind, relative to the deployment
+#: directory. Named here so a half-finished shell build fails by saying which
+#: piece is missing, rather than producing a package that dies on the card.
+DEPLOYMENT_CONTENTS = (
+    "bitstreams",
+    "python",
+    os.path.join("config", "xfer_config.txt"),
+    "reference",
+)
+
+
+def _deployment(output_dir: str) -> str:
+    """The directory a board backend staged its artifacts into.
+
+    ``deployment``, not ``deploy``: FINN's own ``step_deployment_package``
+    writes the latter -- a bitfile and a PYNQ driver -- and a board with a shell
+    of its own has no use for either.
+    """
+    directory = os.path.join(output_dir, "deployment")
+    missing = [
+        part for part in DEPLOYMENT_CONTENTS if not os.path.exists(os.path.join(directory, part))
+    ]
+    if missing:
+        raise FileNotFoundError("%s holds no %s" % (directory, ", ".join(missing)))
+    return directory
 
 
 def _stage(produce: Callable[[], T], returncode: int) -> Stage[T]:

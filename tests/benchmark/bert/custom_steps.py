@@ -309,10 +309,11 @@ def step_stage_reference_io(model: ModelWrapper, cfg: DataflowBuildConfig) -> Mo
 
 
 def _find_v80_shell_dir(cfg: Any) -> Path:
-    """Locate the V80 shell source directory (``v80_shell/``).
+    """Locate the V80 shell source directory.
 
-    The shell lives statically inside the FINN repo next to this module, so it is
-    resolved relative to this file. ``cfg.v80_shell_dir`` may override it.
+    ``boards/v80/shell``, not a sibling of this module: the shell is a property
+    of the card, not of BERT, and any spec targeting a V80 builds the same one.
+    ``cfg.v80_shell_dir`` may override it.
     """
     if getattr(cfg, "v80_shell_dir", None):
         path = Path(cfg.v80_shell_dir)
@@ -320,7 +321,7 @@ def _find_v80_shell_dir(cfg: Any) -> Path:
             return path
         raise RuntimeError(f"v80_shell_dir specified but not found: {path}")
 
-    default_path = Path(__file__).parent / "v80_shell"
+    default_path = Path(__file__).resolve().parents[1] / "boards" / "v80" / "shell"
     if default_path.exists():
         return default_path
 
@@ -572,11 +573,14 @@ def _render_hw_scripts(v80_shell_dir: Path, build_dir: Path, variables: dict) ->
 
     # Path variables consumed by the TCL templates. ``FINN_RTLLIB_DIR`` lets the
     # shell pull the reviewed RTL building blocks (Q_srl, AXIS dwc) straight from
-    # ``finn-rtllib`` instead of vendoring copies under ``v80_shell/hw/hdl``.
+    # ``finn-rtllib`` instead of vendoring copies under the shell's ``hw/hdl``.
+    # From ``FINN_ROOT``, not by counting parents off the shell: the count was
+    # silently wrong the moment the shell moved directory, and FINN sets the
+    # variable for every build anyway.
     v80_shell_dir = v80_shell_dir.resolve()
     variables = dict(variables)
     variables["V80_SHELL_DIR"] = str(v80_shell_dir)
-    variables["FINN_RTLLIB_DIR"] = str(v80_shell_dir.parents[3] / "finn-rtllib")
+    variables["FINN_RTLLIB_DIR"] = str(Path(os.environ["FINN_ROOT"]) / "finn-rtllib")
 
     block_design = "host"  # BLOCK_DESIGN_CNFG
     renders = [
@@ -802,6 +806,13 @@ def step_v80_sw_build(model: ModelWrapper, cfg: DataflowBuildConfig) -> ModelWra
     if ref_src.exists():
         shutil.copytree(ref_src, ref_dst, dirs_exist_ok=True)
         logger.info(f"Copied reference files to {ref_dst}")
+
+    # Raising the QDMA queue count and hotplugging the card are root-only, so
+    # the package cannot do either itself -- it checks and names the script.
+    # The scripts have to travel for that message to be actionable.
+    util_dst = deploy_dir / "util"
+    shutil.copytree(v80_shell_dir / "util", util_dst, dirs_exist_ok=True)
+    logger.info(f"Copied host scripts to {util_dst}")
 
     logger.info(f"Software artifacts collected in {deploy_dir}")
 

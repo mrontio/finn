@@ -22,18 +22,28 @@ types in `CLAUDE.md`, in about forty lines. Read that first.
 ```
 tests/benchmark/
   CLAUDE.md                # the interface as types, and the invariants around it
-  benchmark.py             # benchmark(spec) -> BenchmarkResult: the one build
+  benchmark.py             # benchmark(spec) -> BenchmarkResult, and evaluate()
   test_benchmark.py        # the hypotheses, asserted once per discovered spec
   lib/
     config.py              # what a spec may ask for, and what the driver owns
     steps.py               # the pipeline as data, and where a spec deviates
     result.py              # what a finished build is worth, read back off disk
+    report.py              # the result atoms and the verdicts -- no FINN, no build dir
+    board.py               # the zip: what the build sends, what the card does with it
+    board_main.py          # the package's __main__.py, staged into the archive
     util.py                # the helpers a model directory reaches for
+  boards/<board>/          # a board whose shell flow is its own
+    execute.py             # runs the bitstream on the card; imported there, not here
+    shell/                 # the shell sources the build steps compile
   models/                  # ONNX models (fetched by download_models.sh)
   <model>/
     __init__.py            # SPEC (one network) or SPECS (a family)
     custom_steps_*.py      # that model's build steps, if it has any
 ```
+
+`lib/report.py`, `lib/board.py` and `boards/<board>/execute.py` are copied into
+the board package and run on a machine that has no FINN. Nothing in them may
+import it.
 
 ## Running
 
@@ -129,7 +139,42 @@ verdict on all the others:
 | `test_analytic_throughput_correspondence` | the estimate predicts the simulation within 10 % |
 | `test_utilisation_correspondence[lut/bram/uram/dsp]` | the estimate predicts the synthesised accelerator within 10 % |
 | `test_semantic_conservation` | cppsim and rtlsim agree exactly, frame for frame |
-| `test_simulation_hardware_correspondence` | the simulation predicts the board (skipped: nothing runs the deployment package yet) |
+| `test_board_package` | the build shipped a package the card can run (skipped where the board has no backend) |
+
+The first four are `evaluate(hypothesis, result)` with a pytest adapter around
+it; the comparison, the tolerance and the evidence string live in
+`benchmark.py` and `lib/report.py`, so the package asserts the board's two by
+the same rules.
+
+## The board package
+
+A build for a board with a backend of its own (`lib/board.py: BACKENDS`) ends at
+a zip, beside the deployment directory under `FINN_BUILD_DIR`:
+
+```
+bert_l1_int8_v80.zip
+  __main__.py               # python bert_l1_int8_v80.zip --pci-bus e2
+  lib/, boards/v80/          # the harness, FINN-free
+  results/                   # the analytic, simulation and hardware results
+  deployment/                # bitstream, runtime, xfer config, reference frames
+```
+
+Copy it to the machine holding the card and run it. It extracts itself — the
+runtime is a C extension and `zipimport` will not load one from an archive —
+programs the card, pushes the reference frames through it and asserts the two
+board hypotheses against the bundled results:
+
+| Hypothesis | Claim |
+|------------|-------|
+| `SimulationPredictsBoard` | rtlsim predicts the measured cycles per frame within 5 % |
+| `BoardSemanticConservation` | the card computes what rtlsim computed, frame for frame |
+
+Verdicts are printed, written to `board_report.json`, and summed into the exit
+status. Nothing comes back to the build: the two machines are separate arrows,
+and the report is the board's own output.
+
+Raising the QDMA queue count needs root, so the package checks and names
+`deployment/util/setup_queues.sh <bus>` rather than attempting it.
 
 ## Adding a model
 

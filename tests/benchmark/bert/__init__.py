@@ -7,12 +7,16 @@
 # SPDX-License-Identifier: MIT
 ############################################################################
 
-"""A quantized BERT encoder on a VCK190, built from the Brainsmith blueprint.
+"""A quantized BERT encoder, built from the Brainsmith blueprint.
 
 This is the ``l6_bert_demo.yaml`` flow stated as a :class:`BenchmarkSpec`: the
 blueprint's ``at_start`` steps go before the prepare phase, its BERT-specific
 streamlining stands in for the optimise-model phase, and its ``finn_config``
 block is what the :class:`~lib.config.Config` here says.
+
+Two of them: :data:`SPEC` on a VCK190, and :data:`V80_SPEC`, which adds the
+blueprint's ``at_end`` steps -- the AMD proprietary V80 shell -- and so is the
+one that ends at a board package.
 
 The ONNX model is **not** committed. Copy a quantized BERT export to
 :data:`MODEL`; until then every hypothesis about this model skips.
@@ -47,6 +51,14 @@ def _streamline(model, cfg):
 CLEANUP = Step("step_bert_cleanup", custom_steps.step_bert_cleanup)
 REMOVE_HEAD = Step("step_remove_head", custom_steps.step_remove_head)
 STREAMLINING = Step("step_bert_streamlining", _streamline)
+
+#: The blueprint's at_end steps: the AMD proprietary V80 shell, built around the
+#: stitched IP, and the artifacts the card needs staged into ``deployment/``.
+#: They run after FINN's own outputs, so :mod:`lib.result` reads the same
+#: estimate, rtlsim and synthesis numbers either way.
+STAGE_REFERENCE_IO = Step("step_stage_reference_io", custom_steps.step_stage_reference_io)
+V80_HW_BUILD = Step("step_v80_hw_build", custom_steps.step_v80_hw_build)
+V80_SW_BUILD = Step("step_v80_sw_build", custom_steps.step_v80_sw_build)
 
 # ---------------------------------------------------------------------------
 # MLO loop-rolling markers -- off for the 1-layer BERT, which has nothing to
@@ -92,6 +104,14 @@ VERIFICATION = (
 )
 
 
+#: The at_start steps, shared by both specs. Both run on the raw export, before
+#: the QONNX conversion the prepare phase opens with.
+_BERT = dict(
+    before={Phase.PREPARE_MODEL: (CLEANUP, REMOVE_HEAD)},
+    instead={Phase.OPTIMIZE_MODEL: (STREAMLINING,)},
+)
+
+
 SPEC = BenchmarkSpec(
     name="bert_l1_int8",
     onnx=lambda: ModelWrapper(suite_dir(*MODEL)),
@@ -104,13 +124,31 @@ SPEC = BenchmarkSpec(
         mlo=None,  # see LOOP_BODY above for the multi-layer case
         verification=VERIFICATION,
     ),
+    injection=StepInjection(**_BERT),
+)
+
+#: The same network on the V80, which is the one board the suite can package for.
+#:
+#: A second spec rather than a flag on the first: the shell build is another
+#: Vivado run on top of the one FINN already does, and the four build hypotheses
+#: are about the network, not the card it is wrapped in. Keeping them apart
+#: means a V80 shell that will not build cannot take the VCK190 verdicts with
+#: it, and the two appear under their own names in the report.
+V80_SPEC = BenchmarkSpec(
+    name="bert_l1_int8_v80",
+    onnx=lambda: ModelWrapper(suite_dir(*MODEL)),
+    config=Config(
+        target_fps=100,
+        # 250 MHz: what the V80 shell drives the role at, and the clock the
+        # cycle counters in boards/v80/execute.py tick to.
+        device=Device(board="V80", clock_period_ns=4.0),
+        mlo=None,
+        verification=VERIFICATION,
+    ),
     injection=StepInjection(
-        # The blueprint's at_start steps. Both run on the raw export, before the
-        # QONNX conversion the prepare phase opens with.
-        before={Phase.PREPARE_MODEL: (CLEANUP, REMOVE_HEAD)},
-        instead={Phase.OPTIMIZE_MODEL: (STREAMLINING,)},
-        # The blueprint's at_end steps -- the V80 shell integration -- stay off,
-        # as they were in the flow this spec replaces:
-        # after={Phase.GENERATE_OUTPUTS: (STAGE_REFERENCE_IO, V80_HW_BUILD, V80_SW_BUILD)},
+        **_BERT,
+        after={Phase.GENERATE_OUTPUTS: (STAGE_REFERENCE_IO, V80_HW_BUILD, V80_SW_BUILD)},
     ),
 )
+
+SPECS = [SPEC, V80_SPEC]

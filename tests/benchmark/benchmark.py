@@ -1,20 +1,27 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""``benchmark(spec) -> BenchmarkResult``: one FINN build, three sets of numbers.
+"""``benchmark(spec) -> BenchmarkResult``: one FINN build, four things to judge.
 
 A model directory contributes a :class:`BenchmarkSpec` and nothing else. This
-module turns one into a ``DataflowBuildConfig``, runs the build and hands the
-output directory to :mod:`lib.result` to be read back.
+module turns one into a ``DataflowBuildConfig``, runs the build, hands the
+output directory to :mod:`lib.result` to be read back, and -- for a board whose
+shell flow is its own -- zips the lot into something the card can run.
+
+:func:`evaluate` is the other half: a verdict on one build hypothesis, from that
+same result. The two board hypotheses are not reachable from here; they are
+asserted on the machine holding the card, by the package.
 
 The pieces live next door: :mod:`lib.config` for what a spec may ask for,
 :mod:`lib.steps` for the pipeline it may deviate from, :mod:`lib.result` for
-what comes back, :mod:`lib.util` for the helpers a model directory uses.
+what comes back, :mod:`lib.board` for the zip, :mod:`lib.report` for what a
+number means, :mod:`lib.util` for the helpers a model directory uses.
 """
 
 import numpy as np
 import os
 from dataclasses import dataclass, field
+from lib.board import BoardPackage, Deployment, backend_for, package_board
 from lib.config import (
     CPPSIM,
     GENERATE_OUTPUTS,
@@ -24,19 +31,39 @@ from lib.config import (
     NodeRef,
     VerificationInput,
 )
+from lib.report import (
+    ANALYTIC_TOL,
+    UTILISATION_TOL,
+    Agreed,
+    AnalyticPredictsSimulation,
+    AnalyticPredictsUtilisation,
+    BuildHypothesis,
+    Failed,
+    FpsTarget,
+    Outcome,
+    Produced,
+    Refuted,
+    SimulationSemanticConservation,
+    StageFailed,
+    differing_frames,
+    drift,
+    require,
+    within,
+)
 from lib.result import (
     AnalyticResult,
     HardwareResult,
     SimulationResult,
     Stage,
     _analytic,
+    _deployment,
     _hardware,
     _simulation,
     _stage,
 )
 from lib.steps import StepInjection, _before_with_reference, _injected, _resolve_steps
 from qonnx.core.modelwrapper import ModelWrapper
-from typing import Callable
+from typing import Callable, assert_never
 
 import finn.builder.build_dataflow as build
 from finn.builder.build_dataflow_config import DataflowBuildConfig
@@ -55,10 +82,18 @@ class BenchmarkSpec:
 
 @dataclass(frozen=True)
 class BenchmarkResult:
-    "Analytic, simulation and hardware outputs. The benchmark's output."
+    """What the build claimed, simulated, synthesised and shipped.
+
+    The fourth is not a fourth set of numbers: the board's numbers do not exist
+    yet and will never come back here. It is the zip that lets the card produce
+    them, and ``Failed`` on it means the package could not be built -- a board
+    with no backend, or a shell build that left a piece out.
+    """
+
     analytic: Stage[AnalyticResult]
     simulation: Stage[SimulationResult]
     hardware: Stage[HardwareResult]
+    package: Stage[BoardPackage]
 
 
 def _make_cfg(
@@ -120,6 +155,34 @@ def _write_verification(verification: VerificationInput, output_dir: str) -> tup
     return paths
 
 
+def _package(
+    spec: BenchmarkSpec,
+    output_dir: str,
+    analytic: Stage[AnalyticResult],
+    simulation: Stage[SimulationResult],
+    hardware: Stage[HardwareResult],
+) -> BoardPackage:
+    """Zip the deployment together with the three results it is judged against.
+
+    All three are required: the package exists to let the card compare itself
+    against them, and one that travels without them can only report what it
+    measured. :func:`lib.report.require` turns a missing one into the
+    ``Failed`` :func:`lib.result._stage` reports.
+    """
+    device = spec.config.device
+    if backend_for(device.board) is None:
+        raise ValueError("%s has no board backend: nothing to package" % device.board)
+    deployment = Deployment(
+        name=spec.name,
+        board=device.board,
+        directory=_deployment(output_dir),
+        clock_period_ns=device.clock_period_ns,
+    )
+    return package_board(
+        deployment, require(analytic), require(simulation), require(hardware)
+    )
+
+
 def benchmark(spec: BenchmarkSpec) -> BenchmarkResult:
     """Build ``spec`` and read back what FINN claimed, simulated and synthesised.
 
@@ -133,8 +196,81 @@ def benchmark(spec: BenchmarkSpec) -> BenchmarkResult:
 
     returncode = build.build_dataflow_cfg(model_file, _make_cfg(spec, output_dir, verify_npy))
 
+    analytic = _stage(lambda: _analytic(output_dir), returncode)
+    simulation = _stage(lambda: _simulation(output_dir), returncode)
+    hardware = _stage(lambda: _hardware(output_dir), returncode)
     return BenchmarkResult(
-        analytic=_stage(lambda: _analytic(output_dir), returncode),
-        simulation=_stage(lambda: _simulation(output_dir), returncode),
-        hardware=_stage(lambda: _hardware(output_dir), returncode),
+        analytic=analytic,
+        simulation=simulation,
+        hardware=hardware,
+        package=_stage(
+            lambda: _package(spec, output_dir, analytic, simulation, hardware), returncode
+        ),
     )
+
+
+def evaluate(hypothesis: BuildHypothesis, result: BenchmarkResult) -> Stage[Outcome]:
+    """What ``result`` says about one hypothesis, and the numbers that said it.
+
+    ``Stage``, not a bare ``Outcome``: "the estimate would not read" is not a
+    refutation of what the estimate predicts, and the two must not report the
+    same way. Every path through here states the comparison in the evidence,
+    agreed or not -- a verdict nobody can check the arithmetic of is not worth
+    carrying into the report.
+    """
+    try:
+        match hypothesis:
+            case FpsTarget(budget):
+                measured = require(result.simulation).cycles.steady_state
+                evidence = "%d cycles/frame simulated, %d allowed" % (measured, budget)
+                return Produced(Agreed(evidence) if measured <= budget else Refuted(evidence))
+
+            case AnalyticPredictsSimulation():
+                estimated = require(result.analytic).cycles.steady_state
+                simulated = require(result.simulation).cycles.steady_state
+                evidence = "estimated %d cycles/frame, simulated %d (%s)" % (
+                    estimated,
+                    simulated,
+                    drift(estimated, simulated),
+                )
+                return Produced(
+                    Agreed(evidence)
+                    if within(estimated, simulated, ANALYTIC_TOL)
+                    else Refuted(evidence)
+                )
+
+            case AnalyticPredictsUtilisation(resource):
+                estimated = getattr(require(result.analytic).utilisation, resource.value)
+                built = getattr(require(result.hardware).utilisation, resource.value)
+                if estimated is None or built is None:
+                    raise StageFailed(
+                        "%s: estimated %s, built %s" % (resource.value, estimated, built)
+                    )
+                evidence = "%s: estimated %d, built %d (%s)" % (
+                    resource.value,
+                    estimated,
+                    built,
+                    drift(estimated, built),
+                )
+                return Produced(
+                    Agreed(evidence)
+                    if within(estimated, built, UTILISATION_TOL)
+                    else Refuted(evidence)
+                )
+
+            case SimulationSemanticConservation():
+                cppsim = require(result.analytic).outputs
+                rtlsim = require(result.simulation).outputs
+                differ = differing_frames(cppsim, rtlsim)
+                if differ is None:
+                    return Produced(
+                        Refuted("%d cppsim frames, %d rtlsim" % (len(cppsim), len(rtlsim)))
+                    )
+                if differ:
+                    return Produced(Refuted("cppsim and rtlsim differ on frames %s" % differ))
+                return Produced(Agreed("%d frames, cppsim for rtlsim" % len(rtlsim)))
+
+            case _:
+                assert_never(hypothesis)
+    except StageFailed as missing:
+        return Failed(str(missing))

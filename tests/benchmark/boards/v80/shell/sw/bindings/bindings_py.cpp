@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <optional>
 #include <cctype>
+#include <utility>
 
 extern "C" {
     #include "dma_v80.h"
@@ -42,6 +43,10 @@ class FPGAOp {
     // Chrono
     std::chrono::time_point<std::chrono::high_resolution_clock> start_time;
     std::chrono::time_point<std::chrono::high_resolution_clock> end_time;
+
+    // Counters of the last forward()
+    uint64_t perf_latency;
+    std::vector<uint64_t> perf_intervals;
 
 private:
 
@@ -86,7 +91,8 @@ public:
     //
     // Ctor
     FPGAOp(std::optional<std::vector<torch::Tensor>> weight_tensors) :
-        is_initialized(false)
+        is_initialized(false),
+        perf_latency(0)
     {
         // Dtypes
         constexpr std::size_t EL_BYTES_IN =
@@ -107,8 +113,12 @@ public:
             (std::string_view(G_OUT_DTYPE) == "UINT8")   ? 1 :
             throw std::runtime_error("Unsupported G_OUT_DTYPE");
 
-        // Setup the FPGA
-        std::string f_path = BW_CONFIG_PATH;
+        // Setup the FPGA. BW_CONFIG_PATH is baked in at compile time and points
+        // into the build host's scratch, which is not where a package carried to
+        // the card is unpacked -- and the card it names may not be the card in
+        // this machine. V80_XFER_CONFIG is how the package says otherwise.
+        const char* env_path = std::getenv("V80_XFER_CONFIG");
+        std::string f_path = env_path ? std::string(env_path) : std::string(BW_CONFIG_PATH);
         if(setup_qdma(f_path.c_str()) < 0)
             throw std::runtime_error("Platform setup failed");
 
@@ -235,25 +245,39 @@ public:
         duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time).count();
         std::cout << "[SYNC] results synced in: " << duration << " us" << std::endl << std::endl;
 
-        // Performance readout
-        uint64_t lint;
-	    double qps;
-        double sclk = 4.0; // System clock
-        std::cout << "[PERF] Total latency: " << csr[(int)RegMap::PERF_LAT_REG] << " cycles (" << ((csr[(int)RegMap::PERF_LAT_REG] * sclk) / 1e6) << " ms)" << std::endl;
+        // Performance readout. The interval register is a FIFO: each read is
+        // the next frame's interval and the write pops it, so every frame is
+        // read exactly once and kept -- perf() hands the same counts to the
+        // benchmark that are printed here.
+        double sclk = 4.0; // System clock, ns
+        perf_latency = csr[(int)RegMap::PERF_LAT_REG];
+        perf_intervals.clear();
+        perf_intervals.reserve(batch_size);
+        std::cout << "[PERF] Total latency: " << perf_latency << " cycles (" << ((perf_latency * sclk) / 1e6) << " ms)" << std::endl;
         for(int i = 0; i < batch_size; i++) {
-            if(i!=batch_size-1) {
-                std::cout << "   ├── Interval (fpga_batch) " << i << ": " << csr[(int)RegMap::PERF_INT_REG] << " cycles (" << ((csr[(int)RegMap::PERF_INT_REG] * sclk) / 1e6) << " ms)" << std::endl;
-            } else {
-                lint = csr[(int)RegMap::PERF_INT_REG];
-                qps = (batch_size * 1e9) / (lint * sclk);
-                std::cout << "   └── Interval (fpga_batch) " << i << ": " << lint << " cycles (" << ((lint * sclk) / 1e6) << " ms)" << std::endl;
-            }
+            uint64_t lint = csr[(int)RegMap::PERF_INT_REG];
             csr[(int)RegMap::PERF_INT_REG] = 0x1; // pop
+            perf_intervals.push_back(lint);
+            std::cout << "   " << (i != batch_size-1 ? "├──" : "└──") << " Interval (fpga_batch) " << i << ": " << lint << " cycles (" << ((lint * sclk) / 1e6) << " ms)" << std::endl;
         }
 
-        std::cout << "[QPS] last iteration: " << (double) (qps * (1024.0/1000)) << std::endl << std::endl;
+        if (!perf_intervals.empty()) {
+            double qps = (batch_size * 1e9) / (perf_intervals.back() * sclk);
+            std::cout << "[QPS] last iteration: " << (double) (qps * (1024.0/1000)) << std::endl << std::endl;
+        }
 
         return out;
+    }
+
+    // The counters of the last forward(), unscaled.
+    //
+    // Cycles, not milliseconds: the benchmark compares them against an rtlsim
+    // cycle count, and dividing by a clock here would only have to be undone.
+    std::pair<uint64_t, std::vector<uint64_t>> perf() const
+    {
+        if (perf_intervals.empty())
+            throw std::runtime_error("no forward() has run yet");
+        return {perf_latency, perf_intervals};
     }
 
     // Getter for initialization status
@@ -283,6 +307,7 @@ PYBIND11_MODULE(v80_rt, m) {
         .def(py::init<std::optional<std::vector<torch::Tensor>>>(),
              py::arg("weight_tensors") = py::none())
         .def("forward", &FPGAOp::forward)
+        .def("perf", &FPGAOp::perf)
         .def("is_initialized", &FPGAOp::is_initialized_status)
         .def_static("in_dtype",  []{ return std::string(G_IN_DTYPE); })
         .def_static("out_dtype", []{ return std::string(G_OUT_DTYPE); })

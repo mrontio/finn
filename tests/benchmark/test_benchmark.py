@@ -15,8 +15,45 @@ import pytest
 import importlib
 import numpy as np
 import os
-from lib.config import N_INPUTS
-from lib.result import Failed, Produced, Stage, _accelerator
+import zipfile
+from boards.v80.execute import _cycles, _xfer_config
+from lib.board import (
+    BACKENDS,
+    Deployment,
+    HostConfig,
+    backend_for,
+    compare_board,
+    package_board,
+)
+from lib.config import Config, Device, N_INPUTS
+from lib.report import (
+    ESTIMATED,
+    FPS_TARGET_TOL,
+    Agreed,
+    AnalyticPredictsSimulation,
+    AnalyticPredictsUtilisation,
+    AnalyticResult,
+    BoardResult,
+    BoardSemanticConservation,
+    Cycles,
+    Failed,
+    FpsTarget,
+    HardwareResult,
+    Outcome,
+    Produced,
+    Refuted,
+    Resource,
+    SimulationPredictsBoard,
+    SimulationResult,
+    SimulationSemanticConservation,
+    Stage,
+    StageFailed,
+    Utilisation,
+    differing_frames,
+    dump_results,
+    load_results,
+)
+from lib.result import _accelerator
 from lib.steps import (
     REFERENCE_ANCHOR,
     STEP_OWNER,
@@ -33,18 +70,9 @@ from lib.util import target_cycles, uniform_frames
 from qonnx.core.datatype import DataType
 from typing import Any, TypeVar, assert_never
 
-from benchmark import BenchmarkResult, BenchmarkSpec, benchmark
+from benchmark import BenchmarkResult, BenchmarkSpec, _package, benchmark, evaluate
 
 T = TypeVar("T")
-
-#: How far each hypothesis allows the two sides to drift.
-FPS_TARGET_TOL = 0.05
-ANALYTIC_TOL = 0.10
-UTILISATION_TOL = 0.10
-HARDWARE_TOL = 0.05
-
-#: The resources FINN estimates; there is no analytic FF model.
-ESTIMATED_RESOURCES = ("lut", "bram", "uram", "dsp")
 
 
 def discover() -> list[BenchmarkSpec]:
@@ -76,8 +104,14 @@ def expect(stage: Stage[T]) -> T:
             assert_never(stage)
 
 
-def within(measured: float, reference: float, tolerance: float) -> bool:
-    return abs(measured - reference) <= tolerance * abs(reference)
+def assert_agreed(stage: Stage[Outcome]) -> None:
+    """One verdict, as a pytest assertion.
+
+    The evidence is the message either way: a failing hypothesis should name
+    the two numbers that refuted it without anyone re-running the build.
+    """
+    outcome = expect(stage)
+    assert isinstance(outcome, Agreed), outcome.evidence
 
 
 # --- the harness itself ----------------------------------------------------
@@ -183,6 +217,261 @@ def test_a_spec_that_replaces_the_reference_anchor_is_rejected():
         _before_with_reference(injection, resolved(injection))
 
 
+# --- the verdicts, and the package that carries them -----------------------
+#
+# Everything below reaches a verdict from results stood up by hand, so the
+# arithmetic the hypotheses turn on is checked without a build -- and so is the
+# machinery the card depends on, which nothing on this host can run.
+
+
+def _frames(count: int = 2, dtype=np.int8) -> tuple[np.ndarray, ...]:
+    return tuple(np.arange(4, dtype=dtype) + frame for frame in range(count))
+
+
+def _analytic_result(steady: int = 100, **utilisation) -> AnalyticResult:
+    totals = dict(lut=1000, ff=None, bram=10, uram=0, dsp=4) | utilisation
+    return AnalyticResult(
+        cycles=Cycles(total=steady * 2, latency=steady, steady_state=steady),
+        utilisation=Utilisation(**totals),
+        outputs=_frames(),
+    )
+
+
+def _simulation_result(steady: int = 100, outputs=None) -> SimulationResult:
+    return SimulationResult(
+        cycles=Cycles(total=steady * 2, latency=steady, steady_state=steady),
+        outputs=_frames() if outputs is None else outputs,
+    )
+
+
+def _hardware_result(**utilisation) -> HardwareResult:
+    totals = dict(lut=1050, ff=2000, bram=11, uram=0, dsp=4) | utilisation
+    return HardwareResult(utilisation=Utilisation(**totals), achieved_clock_mhz=250.0)
+
+
+def _result(**stages) -> BenchmarkResult:
+    produced = dict(
+        analytic=Produced(_analytic_result()),
+        simulation=Produced(_simulation_result()),
+        hardware=Produced(_hardware_result()),
+        package=Failed("not packaged"),
+    )
+    return BenchmarkResult(**(produced | stages))
+
+
+def test_results_cross_to_the_board_unchanged(tmp_path):
+    """The card must compare the frames the build host had, bit for bit.
+
+    Both semantic-conservation hypotheses are exact comparisons, so a frame
+    that changed dtype or order in transit would refute a design that was
+    right. ``ff`` is ``None`` on every analytic result there is, and has to
+    survive as ``None`` rather than become a zero.
+    """
+    directory = str(tmp_path / "results")
+    frames = tuple(np.arange(3, dtype=np.int8) + frame for frame in range(12))
+    analytic, simulation, hardware = (
+        AnalyticResult(Cycles(300, 100, 7), Utilisation(1, None, 2, 3, 4), frames),
+        _simulation_result(outputs=frames),
+        _hardware_result(),
+    )
+    dump_results(directory, analytic, simulation, hardware)
+    read_analytic, read_simulation, read_hardware = load_results(directory)
+
+    assert read_analytic.cycles == analytic.cycles
+    assert read_analytic.utilisation == analytic.utilisation
+    assert read_analytic.utilisation.ff is None
+    assert read_simulation.cycles == simulation.cycles
+    assert read_hardware == hardware
+    # a float that round-tripped through decimal text would not compare equal
+    assert differing_frames(read_analytic.outputs, frames) == []
+    assert read_analytic.outputs[0].dtype == np.int8
+    # arr_10 sorts before arr_2 as text; frame 10 is still the eleventh frame
+    assert np.array_equal(read_simulation.outputs[10], frames[10])
+
+
+def test_a_hypothesis_over_a_missing_result_has_no_verdict():
+    """A result that would not read is not a refutation of anything."""
+    verdict = evaluate(AnalyticPredictsSimulation(), _result(analytic=Failed("no report")))
+    assert isinstance(verdict, Failed) and "no report" in verdict.reason
+
+
+def test_an_unestimated_resource_has_no_verdict():
+    """There is no analytic FF model, so no claim about FF can be refuted."""
+    verdict = evaluate(AnalyticPredictsUtilisation(Resource.FF), _result())
+    assert isinstance(verdict, Failed)
+
+
+@pytest.mark.parametrize(
+    "hypothesis,result,agreed",
+    [
+        (FpsTarget(120), _result(), True),
+        (FpsTarget(80), _result(), False),
+        (AnalyticPredictsSimulation(), _result(), True),
+        (
+            AnalyticPredictsSimulation(),
+            _result(analytic=Produced(_analytic_result(steady=200))),
+            False,
+        ),
+        (AnalyticPredictsUtilisation(Resource.DSP), _result(), True),
+        # 1000 estimated against 1050 built is within 10%; 2000 is not
+        (AnalyticPredictsUtilisation(Resource.LUT), _result(), True),
+        (
+            AnalyticPredictsUtilisation(Resource.LUT),
+            _result(analytic=Produced(_analytic_result(lut=2000))),
+            False,
+        ),
+        (SimulationSemanticConservation(), _result(), True),
+        (
+            SimulationSemanticConservation(),
+            _result(simulation=Produced(_simulation_result(outputs=_frames(count=1)))),
+            False,
+        ),
+        (
+            SimulationSemanticConservation(),
+            _result(simulation=Produced(_simulation_result(outputs=_frames(dtype=np.int16)))),
+            True,  # equal values in a wider type are the same frame
+        ),
+    ],
+)
+def test_a_hypothesis_states_the_numbers_that_decided_it(hypothesis, result, agreed):
+    outcome = expect(evaluate(hypothesis, result))
+    assert isinstance(outcome, Agreed if agreed else Refuted)
+    assert outcome.evidence
+
+
+def test_a_board_with_no_backend_is_not_packaged():
+    assert backend_for("Pynq-Z1") is None
+
+
+def test_every_backend_module_is_there():
+    """``run_package`` imports the backend by name on the card, not here."""
+    suite = os.path.dirname(os.path.abspath(__file__))
+    for module in BACKENDS.values():
+        assert os.path.isfile(os.path.join(suite, *module.split(".")) + ".py")
+
+
+def _deployment_tree(root) -> Deployment:
+    for part in ("bitstreams", "python", "config", "reference", "logs"):
+        (root / "deployment" / part).mkdir(parents=True)
+    (root / "deployment" / "bitstreams" / "design_top.pdi").write_bytes(b"pdi")
+    (root / "deployment" / "config" / "xfer_config.txt").write_text("pci_bus=21\nmode=mm\n")
+    (root / "deployment" / "logs" / "vivado.log").write_text("x" * 1000)
+    return Deployment(
+        name="model", board="V80", directory=str(root / "deployment"), clock_period_ns=4.0
+    )
+
+
+def test_the_package_holds_everything_the_card_needs(tmp_path):
+    """The card has no FINN, no build directory and no copy of this suite."""
+    package = package_board(
+        _deployment_tree(tmp_path), _analytic_result(), _simulation_result(), _hardware_result()
+    )
+    with zipfile.ZipFile(package.path) as archive:
+        names = set(archive.namelist())
+
+    assert {"__main__.py", "package.json", "lib/report.py", "lib/board.py"} <= names
+    assert "boards/v80/execute.py" in names
+    assert {"results/analytic.json", "results/analytic.npz", "results/hardware.json"} <= names
+    assert "deployment/bitstreams/design_top.pdi" in names
+    # build-machine diagnostics are megabytes and nothing on the card reads them
+    assert not any(name.startswith("deployment/logs/") for name in names)
+    # the staging directory is not left behind in the deployment it was zipped from
+    assert not os.path.exists(os.path.join(str(tmp_path / "deployment"), "results"))
+
+
+def _spec(board: str) -> BenchmarkSpec:
+    return BenchmarkSpec(
+        name="model",
+        onnx=lambda: None,
+        config=Config(
+            target_fps=100,
+            device=Device(board=board, clock_period_ns=4.0),
+            mlo=None,
+            verification=np.zeros((N_INPUTS, 1), dtype=np.float32),
+        ),
+    )
+
+
+def test_a_missing_result_leaves_no_package(tmp_path):
+    """A package that travels without the numbers can only report, not judge."""
+    _deployment_tree(tmp_path)
+    with pytest.raises(StageFailed):
+        _package(
+            _spec("V80"),
+            str(tmp_path),
+            Failed("no estimate report"),
+            Produced(_simulation_result()),
+            Produced(_hardware_result()),
+        )
+
+
+def test_a_board_finn_already_handles_is_not_packaged(tmp_path):
+    """Nothing to send: FINN's own shell flow is the whole story for these."""
+    with pytest.raises(ValueError):
+        _package(
+            _spec("Pynq-Z1"),
+            str(tmp_path),
+            Produced(_analytic_result()),
+            Produced(_simulation_result()),
+            Produced(_hardware_result()),
+        )
+
+
+@pytest.mark.parametrize(
+    "board,agreed",
+    [
+        (BoardResult(Cycles(200, 100, 102), _frames()), True),
+        (BoardResult(Cycles(400, 100, 150), _frames()), False),
+    ],
+)
+def test_the_board_is_judged_on_cycles_not_milliseconds(board, agreed):
+    """Both sides are cycle counts, so the signed-off fmax does not enter it."""
+    verdicts = compare_board(
+        _analytic_result(), _simulation_result(), _hardware_result(), board
+    )
+    throughput = next(
+        v for v in verdicts if isinstance(v.hypothesis, SimulationPredictsBoard)
+    )
+    assert isinstance(expect(throughput.outcome), Agreed if agreed else Refuted)
+
+
+def test_the_board_must_compute_what_rtlsim_computed():
+    verdicts = compare_board(
+        _analytic_result(),
+        _simulation_result(),
+        _hardware_result(),
+        BoardResult(Cycles(200, 100, 100), tuple(np.zeros(4, dtype=np.int8) for _ in range(2))),
+    )
+    frames = next(
+        v for v in verdicts if isinstance(v.hypothesis, BoardSemanticConservation)
+    )
+    outcome = expect(frames.outcome)
+    assert isinstance(outcome, Refuted) and "[0, 1]" in outcome.evidence
+
+
+def test_the_cards_counters_read_back_as_cycles():
+    """``latency + (N-1) * steady`` is how every other result reads, so it is how
+    the CSRs are read too -- the hypothesis compares the steady states."""
+    cycles = _cycles(1000, [400, 200, 200, 200])
+    assert cycles.total == 1000
+    assert cycles.steady_state == 200
+    assert cycles.latency == 1000 - 3 * 200
+    # one frame is all fill, and the interval is the only measurement there is
+    assert _cycles(400, [400]) == Cycles(total=400, latency=400, steady_state=400)
+    with pytest.raises(ValueError):
+        _cycles(400, [])
+
+
+def test_the_package_re_points_the_shells_config(tmp_path):
+    """The shell names the card it was built beside, and bakes in a path."""
+    source = tmp_path / "xfer_config.txt"
+    source.write_text("pci_bus=e2\npci_device=00\nfunction=1\nmode=mm\nq_range=0:0\n")
+    rewritten = _xfer_config(str(source), HostConfig(pci_bus="21", queue_max=100))
+    assert "pci_bus=21\n" in rewritten
+    assert "pci_bus=e2" not in rewritten
+    assert rewritten.splitlines()[1:] == source.read_text().splitlines()[1:]
+
+
 # --- the hypotheses --------------------------------------------------------
 #
 # One hypothesis per test. pytest has no soft assertion -- the first ``assert``
@@ -250,29 +539,17 @@ def hypothesis(test):
 @hypothesis
 def test_fps_target(spec, built):
     """[FPS Target] the simulated design reaches ``target_fps``, less 5%."""
-    simulation = expect(built(spec).simulation)
-    budget = target_cycles(spec.config) / (1 - FPS_TARGET_TOL)
-    assert simulation.cycles.steady_state <= budget, "%d cycles/frame simulated, %.0f allowed" % (
-        simulation.cycles.steady_state,
-        budget,
-    )
+    budget = round(target_cycles(spec.config) / (1 - FPS_TARGET_TOL))
+    assert_agreed(evaluate(FpsTarget(budget), built(spec)))
 
 
 @hypothesis
 def test_analytic_throughput_correspondence(spec, built):
     """[Analytical Throughput Correspondence] the estimate predicts the simulation."""
-    output = built(spec)
-    analytic = expect(output.analytic)
-    simulation = expect(output.simulation)
-    assert within(
-        analytic.cycles.steady_state, simulation.cycles.steady_state, ANALYTIC_TOL
-    ), "estimated %d cycles/frame, simulated %d" % (
-        analytic.cycles.steady_state,
-        simulation.cycles.steady_state,
-    )
+    assert_agreed(evaluate(AnalyticPredictsSimulation(), built(spec)))
 
 
-@pytest.mark.parametrize("resource", ESTIMATED_RESOURCES)
+@pytest.mark.parametrize("resource", ESTIMATED, ids=lambda r: r.value)
 @hypothesis
 def test_utilisation_correspondence(spec, resource, built):
     """[Utilisation Correspondence] the estimate predicts the synthesised accelerator.
@@ -284,47 +561,32 @@ def test_utilisation_correspondence(spec, resource, built):
     generated, so the DMA engines and the shell around them are left out of the
     built side by :func:`lib.result._accelerator`.
     """
-    output = built(spec)
-    estimated = getattr(expect(output.analytic).utilisation, resource)
-    actual = getattr(expect(output.hardware).utilisation, resource)
-    assert within(estimated, actual, UTILISATION_TOL), "%s: estimated %s, built %s" % (
-        resource,
-        estimated,
-        actual,
-    )
+    assert_agreed(evaluate(AnalyticPredictsUtilisation(resource), built(spec)))
 
 
 @hypothesis
 def test_semantic_conservation(spec, built):
     """[Semantic Conservation] cppsim and rtlsim agree exactly, frame for frame."""
-    output = built(spec)
-    analytic = expect(output.analytic)
-    simulation = expect(output.simulation)
-    # the count first: zip would otherwise hide a short side
-    assert len(analytic.outputs) == len(simulation.outputs), "%d cppsim frames, %d rtlsim" % (
-        len(analytic.outputs),
-        len(simulation.outputs),
-    )
-    differ = [
-        frame
-        for frame, (cppsim, rtlsim) in enumerate(zip(analytic.outputs, simulation.outputs))
-        if not np.array_equal(cppsim, rtlsim)
-    ]
-    assert not differ, "cppsim and rtlsim differ on frames %s" % differ
+    assert_agreed(evaluate(SimulationSemanticConservation(), built(spec)))
 
 
 @hypothesis
-def test_simulation_hardware_correspondence(spec, built):
-    """[Simulation:Hardware Correspondence] the simulation predicts the board."""
-    output = built(spec)
-    hardware = expect(output.hardware)
-    # absent is not the same as failed: nothing runs the deployment package yet
-    if hardware.board is None:
-        pytest.skip("no board run: nothing executes the deployment package yet")
-    simulation = expect(output.simulation)
-    assert within(
-        simulation.cycles.steady_state, hardware.board.cycles.steady_state, HARDWARE_TOL
-    ), "simulated %d cycles/frame, measured %d" % (
-        simulation.cycles.steady_state,
-        hardware.board.cycles.steady_state,
-    )
+def test_board_package(spec, built):
+    """[Board Package] the build shipped something the card can run.
+
+    Not a hypothesis about the design -- the two hypotheses about what the card
+    does are asserted there, by the package, and never come back. This is the
+    claim that the package exists and holds its four parts, which is the last
+    thing the build host is in a position to say.
+    """
+    if backend_for(spec.config.device.board) is None:
+        pytest.skip(
+            "%s has no board backend: FINN's own shell flow is all of it"
+            % spec.config.device.board
+        )
+    package = expect(built(spec).package)
+    with zipfile.ZipFile(package.path) as archive:
+        names = set(archive.namelist())
+    for part in ("__main__.py", "package.json", "results/analytic.json"):
+        assert part in names, "%s holds no %s" % (package.path, part)
+    assert any(name.startswith("deployment/bitstreams/") for name in names)
