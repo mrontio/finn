@@ -13,7 +13,11 @@ import numpy as np
 from collections import namedtuple
 from dataclasses import dataclass
 
-from finn.builder.build_dataflow_config import DataflowOutputType, VerificationStepType
+from finn.builder.build_dataflow_config import (
+    AutoFIFOSizingMethod,
+    DataflowOutputType,
+    VerificationStepType,
+)
 
 # --- what a model asks for -------------------------------------------------
 
@@ -65,6 +69,14 @@ GENERATE_OUTPUTS = [
 
 CPPSIM = VerificationStepType.FOLDED_HLS_CPPSIM
 RTLSIM = VerificationStepType.STITCHED_IP_RTLSIM
+
+#: How an MLO model's FIFOs are sized. Not a tuning knob and not a deviation a
+#: spec may state: ``largefifo_rtlsim``, FINN's default, cannot simulate a
+#: FINNLoop as part of its stitched design, and FINN rejects the combination
+#: before the first step runs. Of the two strategies that can, the analytical
+#: one builds each node's token access vector from its tree model rather than
+#: measuring it with rtlsim, so it costs the build nothing.
+MLO_FIFO_STRATEGY = AutoFIFOSizingMethod.HEURISTIC_ANALYTICAL
 
 # SetLoopBoundary reads only .name off each endpoint, and the config is built
 # before the model is loaded.

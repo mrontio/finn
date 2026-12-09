@@ -25,6 +25,7 @@ from lib.board import BoardPackage, Deployment, backend_for, package_board
 from lib.config import (
     CPPSIM,
     GENERATE_OUTPUTS,
+    MLO_FIFO_STRATEGY,
     N_INPUTS,
     RTLSIM,
     Config,
@@ -123,6 +124,7 @@ def _make_cfg(
         start, end = config.mlo.node_range
         kwargs |= dict(
             mlo=True,
+            auto_fifo_strategy=MLO_FIFO_STRATEGY,
             loop_body_hierarchy=[list(level) for level in config.mlo.hierarchy],
             loop_body_range=[NodeRef(start), NodeRef(end)],
         )
