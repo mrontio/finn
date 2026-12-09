@@ -13,7 +13,7 @@ import os
 import torch
 from brevitas.export import export_qonnx
 from lib.config import Config, Device
-from lib.steps import STOCK, Step, StepInjection
+from lib.steps import STOCK, Phase, Step, StepInjection
 from lib.util import suite_dir, uniform_frames
 from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
@@ -24,6 +24,7 @@ from qonnx.transformation.merge_onnx_models import MergeONNXModels
 from qonnx.util.cleanup import cleanup as qonnx_cleanup
 
 from benchmark import BenchmarkSpec
+from boards.kv260 import build as kv260_build
 from finn.transformation.qonnx.convert_qonnx_to_finn import ConvertQONNXtoFINN
 from finn.util.basic import make_build_dir
 from finn.util.pytorch import ToTensor
@@ -66,6 +67,16 @@ ADD_POSTPROC = Step("step_add_postproc", _add_postproc)
 #: Both steps run on the QONNX graph, so they go before the dialect conversion.
 INJECTION = StepInjection(before={STOCK["step_qonnx_to_finn"]: (ADD_PREPROC, ADD_POSTPROC)})
 
+#: The same, plus the KV260's own shell: FINN's generate-outputs phase leaves a
+#: stitched IP and a driver, and the two steps after it wrap those in an overlay
+#: with a cycle counter in it and stage the deployment the card is sent. Only
+#: the board whose spec names this one gets them -- the preproc pair is about
+#: the network, the shell is about the card it is wrapped in.
+KV260_INJECTION = StepInjection(
+    before=INJECTION.before,
+    after={Phase.GENERATE_OUTPUTS: (kv260_build.HW_BUILD, kv260_build.SW_BUILD)},
+)
+
 #: Raw uint8 pixels, which is what each graph takes once the preproc is on:
 #: MNIST for the two MLP topologies, CIFAR-10 for the convnet.
 MNIST = uniform_frames((1, 28, 28), DataType["UINT8"], seed=0)
@@ -74,7 +85,13 @@ CIFAR10 = uniform_frames((3, 32, 32), DataType["UINT8"], seed=0)
 BASELINE = Device(board="AUP-ZU3_8GB", clock_period_ns=10.0)
 
 
-def _spec(model: str, frames, target_fps: int, device: Device = BASELINE) -> BenchmarkSpec:
+def _spec(
+    model: str,
+    frames,
+    target_fps: int,
+    device: Device = BASELINE,
+    injection: StepInjection = INJECTION,
+) -> BenchmarkSpec:
     name = model if device is BASELINE else "%s_%s" % (model, device.board)
     return BenchmarkSpec(
         name=name,
@@ -85,7 +102,7 @@ def _spec(model: str, frames, target_fps: int, device: Device = BASELINE) -> Ben
             mlo=None,
             verification=frames,
         ),
-        injection=INJECTION,
+        injection=injection,
     )
 
 
@@ -102,6 +119,12 @@ SPECS = [
     _spec("cnv-w1a1", CIFAR10, 2_000),
     _spec("cnv-w1a2", CIFAR10, 500),
     _spec("cnv-w2a2", CIFAR10, 500),
-    _spec("cnv-w1a2", CIFAR10, 500, Device(board="KV260_SOM", clock_period_ns=10.0)),
+    _spec(
+        "cnv-w1a2",
+        CIFAR10,
+        500,
+        Device(board="KV260_SOM", clock_period_ns=10.0),
+        injection=KV260_INJECTION,
+    ),
     _spec("cnv-w2a2", CIFAR10, 500, Device(board="U55C", clock_period_ns=10.0)),
 ]

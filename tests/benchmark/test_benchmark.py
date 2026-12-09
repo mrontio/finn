@@ -57,7 +57,7 @@ from lib.report import (
     load_results,
     ram_kib,
 )
-from lib.result import _accelerator, _deployment
+from lib.result import DEPLOYMENT_CONTENTS, _accelerator, _deployment
 from lib.steps import (
     EXTERNAL_MEMORY_REPORT,
     MEMORY_ANCHOR,
@@ -531,6 +531,19 @@ def _vck190_deployment_tree(root) -> Deployment:
     )
 
 
+def _kv260_deployment_tree(root) -> Deployment:
+    """What ``boards.kv260.build`` stages: the same shape, a ``.bit`` not a PDI."""
+    for part in ("bitstreams", "python", "reference", "logs"):
+        (root / "deployment" / part).mkdir(parents=True)
+    (root / "deployment" / "bitstreams" / "finn-accel.bit").write_bytes(b"bit")
+    (root / "deployment" / "bitstreams" / "finn-accel.hwh").write_text("<hwh/>")
+    (root / "deployment" / "python" / "driver.py").write_text("io_shape_dict = {}\n")
+    (root / "deployment" / "logs" / "vivado.log").write_text("x" * 1000)
+    return Deployment(
+        name="model", board="KV260_SOM", directory=str(root / "deployment"), clock_period_ns=10.0
+    )
+
+
 def test_the_package_holds_everything_the_card_needs(tmp_path):
     """The card has no FINN, no build directory and no copy of this suite."""
     package = package_board(
@@ -568,16 +581,45 @@ def test_the_vck190_package_carries_its_own_backend(tmp_path):
     } <= names
 
 
+def test_the_kv260_package_carries_its_own_backend(tmp_path):
+    """The same PYNQ runtime as the VCK190, over a bitstream rather than a PDI."""
+    package = package_board(
+        _kv260_deployment_tree(tmp_path),
+        _analytic_result(),
+        _simulation_result(),
+        _hardware_result(),
+    )
+    with zipfile.ZipFile(package.path) as archive:
+        names = set(archive.namelist())
+
+    assert "boards/kv260/execute.py" in names
+    assert "boards/vck190/execute.py" not in names
+    assert {
+        "deployment/bitstreams/finn-accel.bit",
+        "deployment/bitstreams/finn-accel.hwh",
+    } <= names
+
+
 @pytest.mark.parametrize(
-    "tree,board", [(_deployment_tree, "V80"), (_vck190_deployment_tree, "VCK190")]
+    "tree,board",
+    [
+        (_deployment_tree, "V80"),
+        (_vck190_deployment_tree, "VCK190"),
+        (_kv260_deployment_tree, "KV260_SOM"),
+    ],
 )
 def test_a_deployment_is_checked_against_its_own_board(tmp_path, tree, board):
-    """Each backend owes different pieces, so each is checked for its own."""
+    """Each backend owes different pieces, so each is checked for its own.
+
+    The two PYNQ boards are the near miss worth having here: their trees differ
+    only in the one artifact PYNQ opens, so a layout read off the wrong board
+    would still find a driver, a handoff and a reference directory.
+    """
     tree(tmp_path)
     assert _deployment(str(tmp_path), board) == str(tmp_path / "deployment")
-    other = "VCK190" if board == "V80" else "V80"
-    with pytest.raises(FileNotFoundError):
-        _deployment(str(tmp_path), other)
+    for other in set(DEPLOYMENT_CONTENTS) - {board}:
+        with pytest.raises(FileNotFoundError):
+            _deployment(str(tmp_path), other)
 
 
 def test_a_board_with_no_declared_layout_is_not_read(tmp_path):

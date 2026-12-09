@@ -1,0 +1,164 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Vendored copy of finn.transformation.fpgadataflow.templates
+# .custom_zynq_shell_template, narrowed to this one board and otherwise kept
+# verbatim but for the lines marked "benchmark:" below, which add the cycle
+# counter the two board hypotheses are measured with. The copy is here rather
+# than in FINN for the reason boards/vck190/shell is: the counter is an
+# instrument of this benchmark, not a feature of FINN's Zynq flow, and upstream
+# stays the thing being measured.
+#
+# Narrowed because upstream serves eight boards from one script and this serves
+# one: the board ladder, the Zynq-7000 branches and the two board-specific PS
+# tweaks are gone, so what is left reads as the design that is actually built.
+#
+# Rendered by boards/kv260/build.py, which fills every marker below. The largest
+# is the config recipe, its own port of MakePYNQProject's block design with the
+# counter spliced into the stream feeding the output IODMA. No comment here may
+# name a marker: the markers are substituted by plain text replacement, so a
+# mention is expanded into the script as readily as the real thing is.
+
+set FREQ_MHZ @FREQ_MHZ@
+set NUM_AXILITE @NUM_AXILITE@
+if {$NUM_AXILITE > 64} {
+    error "Maximum 64 AXI-Lite interfaces supported"
+}
+set NUM_AXIMM @NUM_AXIMM@
+set FPGA_PART @FPGA_PART@
+set OVERLAY_NAME finn_link
+
+create_project $OVERLAY_NAME ./$OVERLAY_NAME -part $FPGA_PART
+
+# the KV260 board definition is vendored, not installed with Vivado
+set paths_prop [get_property BOARD_PART_REPO_PATHS [current_project]]
+set paths_param [get_param board.repoPaths]
+lappend paths_prop $::env(FINN_ROOT)/deps/board_files
+lappend paths_param $::env(FINN_ROOT)/deps/board_files
+set_property BOARD_PART_REPO_PATHS $paths_prop [current_project]
+set_param board.repoPaths $paths_param
+
+set_property board_part xilinx.com:kv260_som:part0:1.3 [current_project]
+
+# benchmark: the cycle counter, as a module reference the config below instances.
+add_files -norecurse -fileset sources_1 @PERF_CSR_SRCS@
+update_compile_order -fileset sources_1
+
+create_bd_design $OVERLAY_NAME
+
+set zynq_ps_vlnv [get_property VLNV [get_ipdefs "xilinx.com:ip:zynq_ultra_ps_e:*"]]
+create_bd_cell -type ip -vlnv $zynq_ps_vlnv zynq_ps
+apply_bd_automation -rule xilinx.com:bd_rule:zynq_ultra_ps_e -config {apply_board_preset "1" }  [get_bd_cells zynq_ps]
+#activate one slave port, deactivate the second master port
+set_property -dict [list CONFIG.PSU__USE__S_AXI_GP2 {1}] [get_bd_cells zynq_ps]
+set_property -dict [list CONFIG.PSU__USE__M_AXI_GP1 {0}] [get_bd_cells zynq_ps]
+#set frequency of PS clock (this can't always be exactly met)
+set_property -dict [list CONFIG.PSU__OVERRIDE__BASIC_CLOCK {0}] [get_bd_cells zynq_ps]
+set_property -dict [list CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ [expr int($FREQ_MHZ)]] [get_bd_cells zynq_ps]
+
+#PL clock: the PS clock. Double-pumped kernels derive their ap_clk2x from it
+#internally (CreateStitchedIP clk2x_gen).
+set pl_clk /zynq_ps/pl_clk0
+
+#instantiate axi interconnect, axi smartconnect
+set interconnect_vlnv [get_property VLNV [get_ipdefs -all "xilinx.com:ip:axi_interconnect:*" -filter design_tool_contexts=~*IPI*]]
+set smartconnect_vlnv [get_property VLNV [get_ipdefs "xilinx.com:ip:smartconnect:*"]]
+create_bd_cell -type ip -vlnv $interconnect_vlnv axi_interconnect_0
+create_bd_cell -type ip -vlnv $smartconnect_vlnv smartconnect_0
+#set number of axilite interfaces, and number of axi master interfaces
+set_property -dict [list CONFIG.NUM_SI $NUM_AXIMM] [get_bd_cells smartconnect_0]
+set_property -dict [list CONFIG.NUM_MI $NUM_AXILITE] [get_bd_cells axi_interconnect_0]
+
+#create reset controller and connect interconnects to PS
+set axi_peripheral_base 0xA0000000
+connect_bd_intf_net [get_bd_intf_pins smartconnect_0/M00_AXI] [get_bd_intf_pins zynq_ps/S_AXI_HP0_FPD]
+connect_bd_intf_net [get_bd_intf_pins zynq_ps/M_AXI_HPM0_FPD] -boundary_type upper [get_bd_intf_pins axi_interconnect_0/S00_AXI]
+#connect interconnect clocks and resets
+apply_bd_automation -rule xilinx.com:bd_rule:clkrst -config [list Clk $pl_clk Freq {} Ref_Clk0 {} Ref_Clk1 {} Ref_Clk2 {}]  [get_bd_pins axi_interconnect_0/ACLK]
+apply_bd_automation -rule xilinx.com:bd_rule:clkrst -config [list Clk $pl_clk Freq {} Ref_Clk0 {} Ref_Clk1 {} Ref_Clk2 {}]  [get_bd_pins axi_interconnect_0/S00_ACLK]
+apply_bd_automation -rule xilinx.com:bd_rule:clkrst -config [list Clk $pl_clk Freq {} Ref_Clk0 {} Ref_Clk1 {} Ref_Clk2 {}]  [get_bd_pins zynq_ps/saxihp0_fpd_aclk]
+connect_bd_net [get_bd_pins axi_interconnect_0/ARESETN] [get_bd_pins smartconnect_0/aresetn]
+
+#procedure used by below IP instantiations to map BD address segments based on the axi interface aperture
+proc assign_axi_addr_proc {axi_intf_path} {
+    #global variable holds current base address
+    global axi_peripheral_base
+    #infer range
+    set range [expr 2**[get_property CONFIG.ADDR_WIDTH [get_bd_intf_pins $axi_intf_path]]]
+    set range [expr $range < 4096 ? 4096 : $range]
+    #align base address to range
+    set offset [expr ($axi_peripheral_base + ($range-1)) & ~($range-1)]
+    #perform assignment
+    assign_bd_address [get_bd_addr_segs $axi_intf_path/Reg*] -offset $offset -range $range
+    #advance base address
+    set axi_peripheral_base [expr $offset + $range]
+}
+
+#custom IP instantiations/connections start here
+@CONFIG@
+
+#MLO (Multi-Layer Offload) weight streaming
+set mlo_mm_pins [get_bd_intf_pins -quiet -of_objects [get_bd_cells] \
+    -filter {MODE == Master && (NAME == m_axi_intermediate_frame || NAME =~ m_axi_MVAU_*)}]
+if {[llength $mlo_mm_pins] > 0} {
+    set_property -dict [list CONFIG.PSU__USE__S_AXI_GP3 {1}] [get_bd_cells zynq_ps]
+    create_bd_cell -type ip -vlnv $smartconnect_vlnv smartconnect_mlo
+    set_property -dict [list CONFIG.NUM_SI [llength $mlo_mm_pins]] [get_bd_cells smartconnect_mlo]
+    connect_bd_intf_net [get_bd_intf_pins smartconnect_mlo/M00_AXI] [get_bd_intf_pins zynq_ps/S_AXI_HP1_FPD]
+    set mlo_si_idx 0
+    foreach mlo_mm_pin $mlo_mm_pins {
+        set mlo_si_name [format "S%02d_AXI" $mlo_si_idx]
+        connect_bd_intf_net $mlo_mm_pin [get_bd_intf_pins smartconnect_mlo/$mlo_si_name]
+        incr mlo_si_idx
+    }
+    connect_bd_net [get_bd_pins smartconnect_mlo/aclk] [get_bd_pins $pl_clk]
+    connect_bd_net [get_bd_pins zynq_ps/saxihp1_fpd_aclk] [get_bd_pins $pl_clk]
+    connect_bd_net [get_bd_pins smartconnect_mlo/aresetn] [get_bd_pins axi_interconnect_0/ARESETN]
+}
+
+# set up debug
+# The clock source is pl_clk0 and not the FCLK_CLK0 upstream names here: that is
+# a Zynq-7000 pin, and this board has a zynq_ultra_ps_e.
+if {@ENABLE_DEBUG@ == 1} {
+    set_property HDL_ATTRIBUTE.DEBUG true [get_bd_intf_nets {idma0_m_axis_0}]
+    set_property HDL_ATTRIBUTE.DEBUG true [get_bd_intf_nets {StreamingDataflowPartition_1_m_axis_0}]
+    set_property HDL_ATTRIBUTE.DEBUG true [get_bd_intf_nets {smartconnect_0_M00_AXI}]
+    apply_bd_automation -rule xilinx.com:bd_rule:debug -dict [list \
+                                                              [get_bd_intf_nets smartconnect_0_M00_AXI] {AXI_R_ADDRESS "Data and Trigger" AXI_R_DATA "Data and Trigger" AXI_W_ADDRESS "Data and Trigger" AXI_W_DATA "Data and Trigger" AXI_W_RESPONSE "Data and Trigger" CLK_SRC "/zynq_ps/pl_clk0" SYSTEM_ILA "Auto" APC_EN "0" } \
+                                                              [get_bd_intf_nets idma0_m_axis_0] {AXIS_SIGNALS "Data and Trigger" CLK_SRC "/zynq_ps/pl_clk0" SYSTEM_ILA "Auto" APC_EN "0" } \
+                                                              [get_bd_intf_nets StreamingDataflowPartition_1_m_axis_0] {AXIS_SIGNALS "Data and Trigger" CLK_SRC "/zynq_ps/pl_clk0" SYSTEM_ILA "Auto" APC_EN "0" } \
+                                                             ]
+}
+
+#finalize clock and reset connections for interconnects
+apply_bd_automation -rule xilinx.com:bd_rule:clkrst -config [list Clk $pl_clk]  [get_bd_pins axi_interconnect_0/M*_ACLK]
+
+save_bd_design
+assign_bd_address
+validate_bd_design
+
+set_property SYNTH_CHECKPOINT_MODE "Hierarchical" [ get_files ${OVERLAY_NAME}.bd ]
+make_wrapper -files [get_files ${OVERLAY_NAME}.bd] -import -fileset sources_1 -top
+
+set_property strategy Flow_PerfOptimized_high [get_runs synth_1]
+set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE AlternateRoutability [get_runs synth_1]
+set_property STEPS.SYNTH_DESIGN.ARGS.RETIMING true [get_runs synth_1]
+set_property strategy Performance_ExtraTimingOpt [get_runs impl_1]
+set_property STEPS.OPT_DESIGN.ARGS.DIRECTIVE Explore [get_runs impl_1]
+set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1]
+set_property STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1]
+set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
+
+launch_runs -to_step write_bitstream impl_1 -jobs @NUM_WORKERS@
+wait_on_run [get_runs impl_1]
+
+set impl_status [get_property STATUS [get_runs impl_1]]
+if { [string match "*Complete*" $impl_status] == 0 } {
+    error "Implementation did not complete (status: $impl_status)"
+}
+
+# generate synthesis report
+open_run impl_1
+report_utilization -hierarchical -hierarchical_depth 4 -file synth_report.xml -format xml
+report_timing_summary -file timing_summary_routed.rpt
+close_project

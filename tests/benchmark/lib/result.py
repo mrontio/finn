@@ -144,9 +144,10 @@ def _hardware(output_dir: str) -> HardwareResult:
 #: What each board backend's shell build leaves behind, relative to the
 #: deployment directory. Named here so a half-finished shell build fails by
 #: saying which piece is missing, rather than producing a package that dies on
-#: the card. Per board, because the two runtimes need different things: the
-#: V80's compiled bindings are configured by ``xfer_config.txt``, where the
-#: VCK190's PYNQ driver reads the overlay out of the handoff beside the PDI.
+#: the card. Per board, because the runtimes need different things: the V80's
+#: compiled bindings are configured by ``xfer_config.txt``, where a PYNQ driver
+#: reads the overlay out of the handoff beside the bitstream -- a PDI on the
+#: VCK190, a ``.bit`` on the KV260.
 DEPLOYMENT_CONTENTS = {
     "V80": (
         "bitstreams",
@@ -156,6 +157,12 @@ DEPLOYMENT_CONTENTS = {
     ),
     "VCK190": (
         os.path.join("bitstreams", "finn-accel.pdi"),
+        os.path.join("bitstreams", "finn-accel.hwh"),
+        "python",
+        "reference",
+    ),
+    "KV260_SOM": (
+        os.path.join("bitstreams", "finn-accel.bit"),
         os.path.join("bitstreams", "finn-accel.hwh"),
         "python",
         "reference",

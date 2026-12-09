@@ -110,9 +110,10 @@ bitfile                    :: Manifest -> Stage BitfilePath
 deployment                 :: Manifest -> Stage Deployment
 
 -- Board Specification
--- Two cards, two shapes. The V80's compiled bindings are configured by an
--- xfer config; the VCK190's PYNQ driver reads the overlay out of the handoff
--- beside the PDI, and runs on the card's own APU -- so there is no bus to name.
+-- Three cards, two shapes. The V80's compiled bindings are configured by an
+-- xfer config; a PYNQ driver reads the overlay out of the handoff beside the
+-- shell bitstream -- a PDI on the VCK190, a .bit on the KV260 -- and runs on
+-- the card's own APU, so there is no bus to name.
 data DeploymentContents =
     V80Contents  ShellBitstream RuntimeDir XferConfig ReferenceDir
   | PynqContents ShellBitstream HwHandoff  RuntimeDir ReferenceDir
@@ -190,12 +191,14 @@ compareBoard :: AnalyticResult -> SimulationResult -> HardwareResult -> BoardRes
   five paths. The layout inside it is fixed and `_deployment` checks it, so
   there is nothing a caller can get wrong by passing the pieces apart.
 - `BoardBackend` is a module named lazily (`BACKENDS = {"V80":
-  "boards.v80.execute", "VCK190": "boards.vck190.execute"}`), not a record of
+  "boards.v80.execute", "VCK190": "boards.vck190.execute", "KV260_SOM":
+  "boards.kv260.execute"}`), not a record of
   functions. A record would have to be constructed at import time, and
   `shellBuild` imports FINN — which the card does not have. `backendFor`
   returns the module path; `boardName` is its key. `shellBuild` is likewise not
   a field: it is a pair of `Step`s a spec injects after
-  `Phase.GENERATE_OUTPUTS` (`boards/vck190/build.py`, `bert/custom_steps.py`),
+  `Phase.GENERATE_OUTPUTS` (`boards/vck190/build.py`, `boards/kv260/build.py`,
+  `bert/custom_steps.py`),
   because the shell is built inside FINN's own pipeline and not after it.
 - `DeploymentContents` is a per-board tuple of required paths
   (`lib/result.py: DEPLOYMENT_CONTENTS`) checked against the one directory,

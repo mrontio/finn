@@ -102,13 +102,15 @@ class BoardReport:
     verdicts: list[Verdict[BoardHypothesis]]
 
 
-#: The board whose shell flow is its own, and the module that drives its card.
+#: The boards whose shell flow is their own, and the module that drives each
+#: one's card.
 #: A module rather than a record of functions: ``execute`` is the only member
 #: anything on the card calls, and naming it lazily is what keeps the build
 #: steps -- which import FINN -- out of the package.
 BACKENDS = {
     "V80": "boards.v80.execute",
     "VCK190": "boards.vck190.execute",
+    "KV260_SOM": "boards.kv260.execute",
 }
 
 
