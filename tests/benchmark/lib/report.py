@@ -105,6 +105,10 @@ class SimulationResult:
 class HardwareResult:
     utilisation: Utilisation
     achieved_clock_mhz: float
+    #: Worst negative slack, in ns, across the out-of-context timing report.
+    #: Negative means the design missed the clock it was constrained to; the
+    #: fmax above is that slack read back as a frequency.
+    wns_ns: float
 
 
 @dataclass(frozen=True)
@@ -330,5 +334,6 @@ def load_results(
         HardwareResult(
             utilisation=Utilisation(**hardware["utilisation"]),
             achieved_clock_mhz=hardware["achieved_clock_mhz"],
+            wns_ns=hardware["wns_ns"],
         ),
     )

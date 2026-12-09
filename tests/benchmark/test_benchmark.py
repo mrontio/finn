@@ -247,7 +247,7 @@ def _simulation_result(steady: int = 100, outputs=None) -> SimulationResult:
 
 def _hardware_result(**utilisation) -> HardwareResult:
     totals = dict(lut=1050, ff=2000, bram=11, uram=0, dsp=4) | utilisation
-    return HardwareResult(utilisation=Utilisation(**totals), achieved_clock_mhz=250.0)
+    return HardwareResult(utilisation=Utilisation(**totals), achieved_clock_mhz=250.0, wns_ns=1.0)
 
 
 def _result(**stages) -> BenchmarkResult:

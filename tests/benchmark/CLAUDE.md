@@ -102,7 +102,7 @@ estimateNetworkPerformance :: Manifest -> Stage Cycles
 estimateLayerResources     :: Manifest -> Stage Utilisation
 rtlsimPerformance          :: Manifest -> Stage Cycles
 postSynthResources         :: Manifest -> Stage Utilisation
-oocSynthAndTiming          :: Manifest -> Stage AchievedClock
+oocSynthAndTiming          :: Manifest -> Stage (AchievedClock, WorstNegativeSlack)
 verificationOutput         :: VerificationStep -> FrameIndex -> Manifest -> Stage Tensor
 referenceOutput            :: Manifest -> Stage Tensor
 stitchedIP                 :: Manifest -> Stage StitchedIPDir
@@ -140,7 +140,7 @@ data Resource = LUT | FF | BRAM | URAM | DSP
 --- Result types
 data AnalyticResult   = AnalyticResult Cycles Utilisation Outputs
 data SimulationResult = SimulationResult Cycles Outputs
-data HardwareResult   = HardwareResult Utilisation AchievedClock
+data HardwareResult   = HardwareResult Utilisation AchievedClock WorstNegativeSlack
 data BoardResult      = BoardResult Cycles Outputs
 
 data BenchmarkResult = BenchmarkResult

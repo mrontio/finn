@@ -229,19 +229,24 @@ def compare_board(
     simulation, and it was judged on that on the build machine. It travels so
     the evidence can name what was expected end to end.
 
-    Both sides of the throughput claim are cycle counts, so
-    ``achieved_clock_mhz`` does not enter the comparison -- it is reported as
-    the fmax the design was signed off at. Converting either side to a
-    frequency would mix that out-of-context fmax with the clock the shell
-    actually implements, and be wrong in both directions.
+    Both sides of the throughput claim are cycle counts, so neither
+    ``achieved_clock_mhz`` nor ``wns_ns`` enters the comparison -- they are
+    reported as the fmax the design was signed off at and the slack it was
+    signed off with. Converting either side to a frequency would mix that
+    out-of-context fmax with the clock the shell actually implements, and be
+    wrong in both directions.
     """
     measured, predicted = board.cycles.steady_state, simulation.cycles.steady_state
-    throughput = "simulated %d cycles/frame, measured %d (%s); estimated %d, fmax %.1f MHz" % (
-        predicted,
-        measured,
-        drift(measured, predicted),
-        analytic.cycles.steady_state,
-        hardware.achieved_clock_mhz,
+    throughput = (
+        "simulated %d cycles/frame, measured %d (%s); estimated %d, fmax %.1f MHz (WNS %.3f ns)"
+        % (
+            predicted,
+            measured,
+            drift(measured, predicted),
+            analytic.cycles.steady_state,
+            hardware.achieved_clock_mhz,
+            hardware.wns_ns,
+        )
     )
 
     differ = differing_frames(simulation.outputs, board.outputs)

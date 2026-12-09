@@ -134,6 +134,7 @@ def _hardware(output_dir: str) -> HardwareResult:
     return HardwareResult(
         utilisation=_utilisation(_accelerator(resources)),
         achieved_clock_mhz=float(timing["fmax_mhz"]),
+        wns_ns=float(timing["WNS"]),
     )
 
 
