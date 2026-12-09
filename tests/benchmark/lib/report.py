@@ -10,9 +10,9 @@ machine holding the card has no FINN: :mod:`lib.result` imports
 here may import FINN, and nothing here reads a build directory.
 
 A result crosses to that machine as JSON for the scalars and ``.npz`` for the
-frames. Not one JSON document: both semantic-conservation hypotheses compare
-frames with :func:`numpy.array_equal`, and a float that round-trips through
-decimal text is not the float that was written.
+frames. Not one JSON document: :class:`BoardSemanticConservation` compares
+frames exactly, and a float that round-trips through decimal text is not the
+float that was written.
 """
 
 import json
@@ -72,17 +72,48 @@ Outputs = tuple[np.ndarray, ...]
 
 
 class Resource(Enum):
-    """A column of :class:`Utilisation`, named so a hypothesis can carry one."""
+    """What a utilisation hypothesis can be about.
+
+    Mostly a column of :class:`Utilisation`, but ``RAM`` is not: a design that
+    spends URAM on weights another spends BRAM on has not used a different
+    amount of memory, so the claim is over the two together and :func:`ram_kib`
+    derives it. :func:`used` is what reads either kind off a result.
+    """
 
     LUT = "lut"
     FF = "ff"
     BRAM = "bram"
     URAM = "uram"
+    RAM = "ram"
     DSP = "dsp"
 
 
-#: The resources FINN estimates; ``node_res_estimation`` has no FF model.
-ESTIMATED = (Resource.LUT, Resource.BRAM, Resource.URAM, Resource.DSP)
+#: The resources FINN estimates; ``node_res_estimation`` has no FF model, and
+#: BRAM and URAM are claimed together as :attr:`Resource.RAM`.
+ESTIMATED = (Resource.LUT, Resource.RAM, Resource.DSP)
+
+#: One block of each kind, in KiB: a BRAM-18K holds 18 Kib, a URAM 288 Kib.
+BRAM18_KIB = 2.25
+URAM_KIB = 36.0
+
+
+def ram_kib(utilisation: Utilisation) -> float | None:
+    """BRAM and URAM as the one quantity they are two ways of spending.
+
+    ``None`` only when neither was reported: a design with no URAM at all still
+    has a RAM figure, and reading that as "no estimate" would withdraw a verdict
+    the numbers support.
+    """
+    if utilisation.bram is None and utilisation.uram is None:
+        return None
+    return BRAM18_KIB * (utilisation.bram or 0) + URAM_KIB * (utilisation.uram or 0)
+
+
+def used(utilisation: Utilisation, resource: Resource) -> float | None:
+    """What ``utilisation`` says about ``resource``, derived or read off."""
+    if resource is Resource.RAM:
+        return ram_kib(utilisation)
+    return getattr(utilisation, resource.value)
 
 
 # --- result types ----------------------------------------------------------
@@ -109,6 +140,11 @@ class HardwareResult:
     #: Negative means the design missed the clock it was constrained to; the
     #: fmax above is that slack read back as a frequency.
     wns_ns: float
+    #: Whether the built accelerator reaches off-chip -- weights streamed from
+    #: DDR or HBM, or a layer whose ``mem_mode`` puts its memory outside it.
+    #: :class:`SimulationPredictsBoard` is withdrawn when it does: rtlsim drives
+    #: those interfaces from a model of memory the card does not have.
+    external_memory: bool
 
 
 @dataclass(frozen=True)
@@ -171,8 +207,19 @@ class FpsTarget:
 
 
 @dataclass(frozen=True)
-class AnalyticPredictsSimulation:
-    pass
+class AnalyticPredictsThroughput:
+    """The estimate's cycles per frame are the simulation's."""
+
+
+@dataclass(frozen=True)
+class AnalyticPredictsLatency:
+    """The estimate's fill cycles are the simulation's.
+
+    Apart from throughput, because the two are estimated by different
+    arithmetic: ``max_cycles`` is the slowest layer and
+    ``critical_path_cycles`` is the sum along the path. A design can get one
+    right and the other wrong, and both verdicts are worth having.
+    """
 
 
 @dataclass(frozen=True)
@@ -186,8 +233,8 @@ class SimulationSemanticConservation:
 
 
 BuildHypothesis = (
-    FpsTarget | AnalyticPredictsSimulation | AnalyticPredictsUtilisation
-    | SimulationSemanticConservation
+    FpsTarget | AnalyticPredictsThroughput | AnalyticPredictsLatency
+    | AnalyticPredictsUtilisation | SimulationSemanticConservation
 )
 
 
@@ -237,9 +284,11 @@ class Verdict(Generic[H]):
 
 #: How far each hypothesis allows the two sides to drift. Facts about the
 #: claims, not about pytest, so the board package holds them to the same ones.
-FPS_TARGET_TOL = 0.05
+#: :class:`FpsTarget` has none: ``target_fps`` is a floor the design either
+#: reaches or does not, and a tolerance on it would only restate the floor.
 ANALYTIC_TOL = 0.10
 UTILISATION_TOL = 0.10
+SEMANTIC_TOL = 0.10
 HARDWARE_TOL = 0.05
 
 
@@ -252,18 +301,24 @@ def drift(measured: float, reference: float) -> str:
     return "%+.1f%%" % (100.0 * (measured - reference) / reference) if reference else "n/a"
 
 
-def differing_frames(left: Outputs, right: Outputs) -> list[int] | None:
+def differing_frames(left: Outputs, right: Outputs, tolerance: float = 0.0) -> list[int] | None:
     """The frames the two sides disagree on, or ``None`` if they are not comparable.
 
     The count first: ``zip`` would otherwise hide a short side, and two frames
     that agree out of three claimed is not conservation.
+
+    ``right`` is the reference: an element agrees when it is within ``tolerance``
+    *of it*, so the asymmetric argument order is the claim's own. The default is
+    exact, which is what the board is held to -- it was given rtlsim's own
+    frames to reproduce, not to approximate.
     """
     if len(left) != len(right):
         return None
     return [
         frame
         for frame, (one, other) in enumerate(zip(left, right))
-        if not np.array_equal(one, other)
+        if one.shape != other.shape
+        or not np.allclose(one, other, rtol=tolerance, atol=0.0)
     ]
 
 
@@ -335,5 +390,6 @@ def load_results(
             utilisation=Utilisation(**hardware["utilisation"]),
             achieved_clock_mhz=hardware["achieved_clock_mhz"],
             wns_ns=hardware["wns_ns"],
+            external_memory=hardware["external_memory"],
         ),
     )

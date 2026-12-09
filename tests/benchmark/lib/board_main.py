@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     from lib.board import host_for, run_package
-    from lib.report import Agreed
+    from lib.report import Agreed, Failed
 
     report = run_package(
         root,
@@ -68,15 +68,27 @@ def main(argv: list[str] | None = None) -> int:
         args.batch_size if args.batch_size is not None else _frames(root),
     )
 
-    agreed = True
+    # A withdrawn hypothesis is not a refuted one: a design that reaches
+    # off-chip takes itself out of the throughput claim, and exiting non-zero
+    # over that would report a failure the numbers never alleged.
+    refuted = False
     verdicts = []
     for verdict in report.verdicts:
-        outcome = verdict.outcome.value
-        held = isinstance(outcome, Agreed)
-        agreed = agreed and held
+        stage = verdict.outcome
+        withdrawn = isinstance(stage, Failed)
+        evidence = stage.reason if withdrawn else stage.value.evidence
+        held = not withdrawn and isinstance(stage.value, Agreed)
+        refuted = refuted or not (held or withdrawn)
         name = type(verdict.hypothesis).__name__
-        print("[%s] %s: %s" % ("AGREED" if held else "REFUTED", name, outcome.evidence))
-        verdicts.append({"hypothesis": name, "agreed": held, "evidence": outcome.evidence})
+        label = "NO VERDICT" if withdrawn else "AGREED" if held else "REFUTED"
+        print("[%s] %s: %s" % (label, name, evidence))
+        verdicts.append(
+            {
+                "hypothesis": name,
+                "agreed": None if withdrawn else held,
+                "evidence": evidence,
+            }
+        )
 
     with open(args.report, "w") as out:
         json.dump(
@@ -92,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
             indent=2,
         )
     print("\n%s written" % args.report)
-    return 0 if agreed else 1
+    return 1 if refuted else 0
 
 
 if __name__ == "__main__":

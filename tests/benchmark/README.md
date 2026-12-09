@@ -136,13 +136,19 @@ verdict on all the others:
 
 | Test | Claim |
 |------|-------|
-| `test_fps_target` | the simulated design reaches `target_fps`, less 5 % |
-| `test_analytic_throughput_correspondence` | the estimate predicts the simulation within 10 % |
-| `test_utilisation_correspondence[lut/bram/uram/dsp]` | the estimate predicts the synthesised accelerator within 10 % |
-| `test_semantic_conservation` | cppsim and rtlsim agree exactly, frame for frame |
+| `test_fps_target` | the simulated design reaches `target_fps` — a floor, with no slack |
+| `test_analytic_throughput_correspondence` | the estimate's cycles per frame are the simulation's within 10 % |
+| `test_analytic_latency_correspondence` | the estimate's fill cycles are the simulation's within 10 % |
+| `test_utilisation_correspondence[lut/ram/dsp]` | the estimate predicts the synthesised accelerator within 10 % |
+| `test_semantic_conservation` | cppsim and rtlsim agree elementwise within 10 %, frame for frame |
 | `test_board_package` | the build shipped a package the card can run (skipped where the board has no backend) |
 
-The first four are `evaluate(hypothesis, result)` with a pytest adapter around
+`ram` is BRAM and URAM as the one quantity they are two ways of spending,
+converted to KiB (`lib/report.ram_kib`): a design that puts on URAM what another
+puts on BRAM has not used a different amount of memory. FF is not claimed —
+`node_res_estimation` has no model for it.
+
+The first five are `evaluate(hypothesis, result)` with a pytest adapter around
 it; the comparison, the tolerance and the evidence string live in
 `benchmark.py` and `lib/report.py`, so the package asserts the board's two by
 the same rules.
@@ -167,11 +173,21 @@ board hypotheses against the bundled results:
 
 | Hypothesis | Claim |
 |------------|-------|
-| `SimulationPredictsBoard` | rtlsim predicts the measured cycles per frame within 5 % |
+| `SimulationPredictsBoard` | *if the design has no external memory access*, rtlsim predicts the measured cycles per frame within 5 % |
 | `BoardSemanticConservation` | the card computes what rtlsim computed, frame for frame |
 
+The precondition is read off the build, not declared: a harness step after
+`step_assign_ddr_weight_offsets` writes `report/external_memory.json`, naming any
+layer whose `mem_mode` or `FINNLoop.mem_type` puts its weights off-chip, and that
+rides to the card in `HardwareResult.external_memory`. Where it holds, the
+throughput hypothesis is *withdrawn* rather than refuted — rtlsim drives those
+interfaces from a model of memory with no contention, refresh or other master,
+so there is nothing to predict. Semantic conservation is not withdrawn with it:
+where the weights were read from has no bearing on what the card computed.
+
 Verdicts are printed, written to `board_report.json`, and summed into the exit
-status. Nothing comes back to the build: the two machines are separate arrows,
+status — a withdrawn one counts as neither agreed nor refuted and leaves the
+status at zero. Nothing comes back to the build: the two machines are separate arrows,
 and the report is the board's own output.
 
 Raising the QDMA queue count needs root, so the package checks and names

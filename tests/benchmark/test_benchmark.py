@@ -13,6 +13,7 @@ still reports a verdict on all the others.
 import pytest
 
 import importlib
+import json
 import numpy as np
 import os
 import zipfile
@@ -28,9 +29,10 @@ from lib.board import (
 from lib.config import Config, Device, N_INPUTS
 from lib.report import (
     ESTIMATED,
-    FPS_TARGET_TOL,
+    SEMANTIC_TOL,
     Agreed,
-    AnalyticPredictsSimulation,
+    AnalyticPredictsLatency,
+    AnalyticPredictsThroughput,
     AnalyticPredictsUtilisation,
     AnalyticResult,
     BoardResult,
@@ -53,22 +55,31 @@ from lib.report import (
     differing_frames,
     dump_results,
     load_results,
+    ram_kib,
 )
 from lib.result import _accelerator, _deployment
 from lib.steps import (
+    EXTERNAL_MEMORY_REPORT,
+    MEMORY_ANCHOR,
     REFERENCE_ANCHOR,
     STEP_OWNER,
     STOCK,
     Phase,
     Step,
     StepInjection,
+    _after_with_memory,
     _anchor_name,
     _before_with_reference,
     _fires,
+    _record_external_memory,
     _resolve_steps,
 )
 from lib.util import target_cycles, uniform_frames
+from onnx import TensorProto, helper
 from qonnx.core.datatype import DataType
+from qonnx.core.modelwrapper import ModelWrapper
+from qonnx.util.basic import qonnx_make_model
+from types import SimpleNamespace
 from typing import Any, TypeVar, assert_never
 
 from benchmark import BenchmarkResult, BenchmarkSpec, _package, benchmark, evaluate
@@ -118,6 +129,22 @@ def assert_agreed(stage: Stage[Outcome]) -> None:
 # --- the harness itself ----------------------------------------------------
 
 _CUSTOM = Step("step_custom", lambda model, cfg: model)
+
+
+def _one_node_model(attrs: dict) -> ModelWrapper:
+    """A graph of one layer carrying ``attrs``, for the memory probe to read."""
+    tensor = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])
+    node = helper.make_node(
+        "MVAU_hls",
+        ["x"],
+        ["y"],
+        name="the_layer",
+        domain="finn.custom_op.fpgadataflow.hls",
+        backend="fpgadataflow",
+        **attrs,
+    )
+    graph = helper.make_graph([node], "probe", [tensor], [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])])
+    return ModelWrapper(qonnx_make_model(graph))
 
 
 def resolved(injection: StepInjection) -> list[Any]:
@@ -218,6 +245,61 @@ def test_a_spec_that_replaces_the_reference_anchor_is_rejected():
         _before_with_reference(injection, resolved(injection))
 
 
+def test_the_memory_probe_has_somewhere_to_run():
+    """Its anchor is a step inside a phase no spec may expand, so it always fires."""
+    steps = resolved(StepInjection())
+    anchor = _anchor_name(MEMORY_ANCHOR)
+    assert _fires(anchor, steps)
+    after = _after_with_memory(StepInjection(), steps)
+    assert [fn.__name__ for fn in after[anchor]] == ["step_record_external_memory"]
+
+
+def test_the_memory_probe_runs_after_what_a_spec_injected():
+    """The probe reads the graph the spec's own deviations left behind."""
+    injection = StepInjection(after={MEMORY_ANCHOR: (_CUSTOM,)})
+    after = _after_with_memory(injection, resolved(injection))
+    assert [fn.__name__ for fn in after[_anchor_name(MEMORY_ANCHOR)]] == [
+        "step_custom",
+        "step_record_external_memory",
+    ]
+
+
+@pytest.mark.parametrize(
+    "mem_mode,mem_type,external",
+    [
+        ("internal_embedded", "", False),
+        ("internal_decoupled", "", False),
+        ("external", "", True),
+        ("external_mem", "", True),
+        ("dynamic", "", True),
+        # MLO says it the other way: the loop names where its bodies stream from
+        ("", "DDR", True),
+        ("", "HBM", True),
+        ("", "", False),
+    ],
+)
+def test_the_probe_names_the_memory_the_design_reaches(
+    tmp_path, monkeypatch, mem_mode, mem_type, external
+):
+    attrs = {k: v for k, v in (("mem_mode", mem_mode), ("mem_type", mem_type)) if v}
+    model = _one_node_model(attrs)
+    cfg = SimpleNamespace(output_dir=str(tmp_path))
+    monkeypatch.setattr("lib.steps.is_fpgadataflow_node", lambda node: True)
+    monkeypatch.setattr(
+        "lib.steps.getCustomOp",
+        lambda node: SimpleNamespace(
+            get_nodeattr_types=lambda: {k: () for k in attrs},
+            get_nodeattr=attrs.get,
+        ),
+    )
+
+    assert _record_external_memory(model, cfg) is model
+    with open(os.path.join(str(tmp_path), "report", EXTERNAL_MEMORY_REPORT)) as report:
+        recorded = json.load(report)
+    assert recorded["external"] is external
+    assert recorded["nodes"] == (["the_layer"] if external else [])
+
+
 # --- the verdicts, and the package that carries them -----------------------
 #
 # Everything below reaches a verdict from results stood up by hand, so the
@@ -229,25 +311,44 @@ def _frames(count: int = 2, dtype=np.int8) -> tuple[np.ndarray, ...]:
     return tuple(np.arange(4, dtype=dtype) + frame for frame in range(count))
 
 
-def _analytic_result(steady: int = 100, **utilisation) -> AnalyticResult:
+def _analytic_result(steady: int = 100, latency: int | None = None, **utilisation) -> AnalyticResult:
     totals = dict(lut=1000, ff=None, bram=10, uram=0, dsp=4) | utilisation
     return AnalyticResult(
-        cycles=Cycles(total=steady * 2, latency=steady, steady_state=steady),
+        cycles=_cycles(steady, latency),
         utilisation=Utilisation(**totals),
         outputs=_frames(),
     )
 
 
-def _simulation_result(steady: int = 100, outputs=None) -> SimulationResult:
+def _simulation_result(
+    steady: int = 100, outputs=None, latency: int | None = None
+) -> SimulationResult:
     return SimulationResult(
-        cycles=Cycles(total=steady * 2, latency=steady, steady_state=steady),
+        cycles=_cycles(steady, latency),
         outputs=_frames() if outputs is None else outputs,
     )
 
 
-def _hardware_result(**utilisation) -> HardwareResult:
+def _scaled_analytic(factor: float) -> AnalyticResult:
+    "cppsim frames that are the rtlsim ones off by a fixed relative amount."
+    analytic = _analytic_result()
+    scaled = tuple(frame * factor for frame in _frames())
+    return AnalyticResult(analytic.cycles, analytic.utilisation, scaled)
+
+
+def _cycles(steady: int, latency: int | None) -> Cycles:
+    "Latency defaults to the steady state, so a test naming one says only that."
+    return Cycles(total=steady * 2, latency=steady if latency is None else latency, steady_state=steady)
+
+
+def _hardware_result(external_memory: bool = False, **utilisation) -> HardwareResult:
     totals = dict(lut=1050, ff=2000, bram=11, uram=0, dsp=4) | utilisation
-    return HardwareResult(utilisation=Utilisation(**totals), achieved_clock_mhz=250.0, wns_ns=1.0)
+    return HardwareResult(
+        utilisation=Utilisation(**totals),
+        achieved_clock_mhz=250.0,
+        wns_ns=1.0,
+        external_memory=external_memory,
+    )
 
 
 def _result(**stages) -> BenchmarkResult:
@@ -263,17 +364,18 @@ def _result(**stages) -> BenchmarkResult:
 def test_results_cross_to_the_board_unchanged(tmp_path):
     """The card must compare the frames the build host had, bit for bit.
 
-    Both semantic-conservation hypotheses are exact comparisons, so a frame
-    that changed dtype or order in transit would refute a design that was
-    right. ``ff`` is ``None`` on every analytic result there is, and has to
-    survive as ``None`` rather than become a zero.
+    :class:`BoardSemanticConservation` is an exact comparison, so a frame that
+    changed dtype or order in transit would refute a design that was right.
+    ``ff`` is ``None`` on every analytic result there is, and has to survive as
+    ``None`` rather than become a zero; ``external_memory`` decides on the card
+    whether the throughput claim is made at all, so it has to cross too.
     """
     directory = str(tmp_path / "results")
     frames = tuple(np.arange(3, dtype=np.int8) + frame for frame in range(12))
     analytic, simulation, hardware = (
         AnalyticResult(Cycles(300, 100, 7), Utilisation(1, None, 2, 3, 4), frames),
         _simulation_result(outputs=frames),
-        _hardware_result(),
+        _hardware_result(external_memory=True),
     )
     dump_results(directory, analytic, simulation, hardware)
     read_analytic, read_simulation, read_hardware = load_results(directory)
@@ -292,7 +394,7 @@ def test_results_cross_to_the_board_unchanged(tmp_path):
 
 def test_a_hypothesis_over_a_missing_result_has_no_verdict():
     """A result that would not read is not a refutation of anything."""
-    verdict = evaluate(AnalyticPredictsSimulation(), _result(analytic=Failed("no report")))
+    verdict = evaluate(AnalyticPredictsThroughput(), _result(analytic=Failed("no report")))
     assert isinstance(verdict, Failed) and "no report" in verdict.reason
 
 
@@ -302,16 +404,43 @@ def test_an_unestimated_resource_has_no_verdict():
     assert isinstance(verdict, Failed)
 
 
+def test_the_two_kinds_of_block_are_counted_in_the_same_unit():
+    """A BRAM-18K is 2.25 KiB and a URAM 36 KiB, so sixteen of one is one of the other."""
+    assert ram_kib(Utilisation(None, None, 16, 0, None)) == 36.0
+    assert ram_kib(Utilisation(None, None, 0, 1, None)) == 36.0
+    assert ram_kib(Utilisation(None, None, 4, 2, None)) == 81.0
+    # a design with no URAM at all still has a RAM figure
+    assert ram_kib(Utilisation(None, None, 8, None, None)) == 18.0
+    assert ram_kib(Utilisation(None, None, None, None, None)) is None
+
+
 @pytest.mark.parametrize(
     "hypothesis,result,agreed",
     [
         (FpsTarget(120), _result(), True),
+        (FpsTarget(100), _result(), True),  # the budget is a ceiling, not a bound to clear
         (FpsTarget(80), _result(), False),
-        (AnalyticPredictsSimulation(), _result(), True),
+        (AnalyticPredictsThroughput(), _result(), True),
         (
-            AnalyticPredictsSimulation(),
+            AnalyticPredictsThroughput(),
             _result(analytic=Produced(_analytic_result(steady=200))),
             False,
+        ),
+        # the two cycle claims are decided apart: same steady state, different fill
+        (
+            AnalyticPredictsLatency(),
+            _result(analytic=Produced(_analytic_result(latency=105))),
+            True,
+        ),
+        (
+            AnalyticPredictsLatency(),
+            _result(analytic=Produced(_analytic_result(latency=200))),
+            False,
+        ),
+        (
+            AnalyticPredictsThroughput(),
+            _result(analytic=Produced(_analytic_result(latency=200))),
+            True,
         ),
         (AnalyticPredictsUtilisation(Resource.DSP), _result(), True),
         # 1000 estimated against 1050 built is within 10%; 2000 is not
@@ -320,6 +449,23 @@ def test_an_unestimated_resource_has_no_verdict():
             AnalyticPredictsUtilisation(Resource.LUT),
             _result(analytic=Produced(_analytic_result(lut=2000))),
             False,
+        ),
+        # 10 BRAM-18K is 22.5 KiB against the 11 built, 24.75 KiB: within 10%
+        (AnalyticPredictsUtilisation(Resource.RAM), _result(), True),
+        # one URAM is 36 KiB, which 22.5 KiB of BRAM does not come near
+        (
+            AnalyticPredictsUtilisation(Resource.RAM),
+            _result(hardware=Produced(_hardware_result(bram=0, uram=1))),
+            False,
+        ),
+        # BRAM spent one side and URAM the other is the same memory either way
+        (
+            AnalyticPredictsUtilisation(Resource.RAM),
+            _result(
+                analytic=Produced(_analytic_result(bram=0, uram=1)),
+                hardware=Produced(_hardware_result(bram=16, uram=0)),
+            ),
+            True,
         ),
         (SimulationSemanticConservation(), _result(), True),
         (
@@ -331,6 +477,16 @@ def test_an_unestimated_resource_has_no_verdict():
             SimulationSemanticConservation(),
             _result(simulation=Produced(_simulation_result(outputs=_frames(dtype=np.int16)))),
             True,  # equal values in a wider type are the same frame
+        ),
+        (
+            SimulationSemanticConservation(),
+            _result(analytic=Produced(_scaled_analytic(1.0 + SEMANTIC_TOL / 2))),
+            True,
+        ),
+        (
+            SimulationSemanticConservation(),
+            _result(analytic=Produced(_scaled_analytic(1.0 + 2 * SEMANTIC_TOL))),
+            False,
         ),
     ],
 )
@@ -485,6 +641,25 @@ def test_the_board_is_judged_on_cycles_not_milliseconds(board, agreed):
     assert isinstance(expect(throughput.outcome), Agreed if agreed else Refuted)
 
 
+def test_a_design_that_reaches_off_chip_is_not_held_to_rtlsim():
+    """No verdict rather than a refutation, and only on the throughput claim.
+
+    rtlsim drives external memory from a model with no contention, so the
+    cycles it counted were never a prediction of the card's. What the card
+    computed is still a prediction, whatever the weights were read from.
+    """
+    verdicts = compare_board(
+        _analytic_result(),
+        _simulation_result(),
+        _hardware_result(external_memory=True),
+        BoardResult(Cycles(1000, 100, 500), _frames()),
+    )
+    by_hypothesis = {type(v.hypothesis): v.outcome for v in verdicts}
+    throughput = by_hypothesis[SimulationPredictsBoard]
+    assert isinstance(throughput, Failed) and "off-chip" in throughput.reason
+    assert isinstance(expect(by_hypothesis[BoardSemanticConservation]), Agreed)
+
+
 def test_the_board_must_compute_what_rtlsim_computed():
     verdicts = compare_board(
         _analytic_result(),
@@ -588,24 +763,36 @@ def hypothesis(test):
 
 @hypothesis
 def test_fps_target(spec, built):
-    """[FPS Target] the simulated design reaches ``target_fps``, less 5%."""
-    budget = round(target_cycles(spec.config) / (1 - FPS_TARGET_TOL))
-    assert_agreed(evaluate(FpsTarget(budget), built(spec)))
+    """[FPS Target] the simulated design reaches ``target_fps``.
+
+    No tolerance: the target is a floor a spec chose, and a design that misses
+    it wants a ``target_fps`` it can meet or a ``StepInjection`` that gets it
+    there -- not a budget quietly widened until it passed.
+    """
+    assert_agreed(evaluate(FpsTarget(round(target_cycles(spec.config))), built(spec)))
 
 
 @hypothesis
 def test_analytic_throughput_correspondence(spec, built):
-    """[Analytical Throughput Correspondence] the estimate predicts the simulation."""
-    assert_agreed(evaluate(AnalyticPredictsSimulation(), built(spec)))
+    """[Analytical Throughput Correspondence] the estimate predicts the cycles/frame."""
+    assert_agreed(evaluate(AnalyticPredictsThroughput(), built(spec)))
+
+
+@hypothesis
+def test_analytic_latency_correspondence(spec, built):
+    """[Analytical Latency Correspondence] the estimate predicts the fill cycles."""
+    assert_agreed(evaluate(AnalyticPredictsLatency(), built(spec)))
 
 
 @pytest.mark.parametrize("resource", ESTIMATED, ids=lambda r: r.value)
 @hypothesis
 def test_utilisation_correspondence(spec, resource, built):
-    """[Utilisation Correspondence] the estimate predicts the synthesised accelerator.
+    """[LUT/RAM/DSP Correspondence] the estimate predicts the synthesised accelerator.
 
-    One case per resource: a design can estimate its LUTs well and its BRAMs
-    badly, and both verdicts are worth having.
+    One case per resource: a design can estimate its LUTs well and its memory
+    badly, and both verdicts are worth having. RAM is the one exception to one
+    case per column -- BRAM and URAM are two ways of spending the same KiB, so
+    they are claimed together.
 
     The accelerator, not the whole design: the estimate covers the layers FINN
     generated, so the DMA engines and the shell around them are left out of the
@@ -616,7 +803,7 @@ def test_utilisation_correspondence(spec, resource, built):
 
 @hypothesis
 def test_semantic_conservation(spec, built):
-    """[Semantic Conservation] cppsim and rtlsim agree exactly, frame for frame."""
+    """[Semantic Conservation] cppsim and rtlsim agree within 10%, frame for frame."""
     assert_agreed(evaluate(SimulationSemanticConservation(), built(spec)))
 
 

@@ -35,6 +35,7 @@ from .report import (
     Stage,
     Utilisation,
 )
+from .steps import EXTERNAL_MEMORY_REPORT
 
 T = TypeVar("T")
 
@@ -131,10 +132,12 @@ def _hardware(output_dir: str) -> HardwareResult:
     report = os.path.join(output_dir, "report")
     resources = _load(os.path.join(report, "post_synth_resources.json"))
     timing = _load(os.path.join(report, "ooc_synth_and_timing.json"))
+    memory = _load(os.path.join(report, EXTERNAL_MEMORY_REPORT))
     return HardwareResult(
         utilisation=_utilisation(_accelerator(resources)),
         achieved_clock_mhz=float(timing["fmax_mhz"]),
         wns_ns=float(timing["WNS"]),
+        external_memory=bool(memory["external"]),
     )
 
 

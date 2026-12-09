@@ -135,12 +135,15 @@ data Stage a = Produced a | Failed Reason
 data Utilisation = Utilisation (Maybe LUT) (Maybe FF) (Maybe BRAM) (Maybe URAM) (Maybe DSP)
 data Cycles = Cycles CycleCount LatencyCycles SteadyStateCycles
 data Outputs = Outputs [Tensor]
-data Resource = LUT | FF | BRAM | URAM | DSP
+data Resource = LUT | FF | BRAM | URAM | RAM | DSP
+ramKiB :: Utilisation -> Maybe Double
+used   :: Utilisation -> Resource -> Maybe Double
 
 --- Result types
 data AnalyticResult   = AnalyticResult Cycles Utilisation Outputs
 data SimulationResult = SimulationResult Cycles Outputs
-data HardwareResult   = HardwareResult Utilisation AchievedClock WorstNegativeSlack
+-- Bool flags if external memory is used
+data HardwareResult   = HardwareResult Utilisation AchievedClock WorstNegativeSlack Bool
 data BoardResult      = BoardResult Cycles Outputs
 
 data BenchmarkResult = BenchmarkResult
@@ -152,7 +155,8 @@ data BenchmarkResult = BenchmarkResult
 -- Tests (Hypotheses)
 data BuildHypothesis -- Checked in software
     = FpsTarget CycleBudget  -- a BenchmarkResult reads a build, not the spec
-    | AnalyticPredictsSimulation
+    | AnalyticPredictsThroughput
+    | AnalyticPredictsLatency
     | AnalyticPredictsUtilisation Resource
     | SimulationSemanticConservation
 data BoardHypothesis -- Checked in hardware (on the board)
@@ -198,6 +202,13 @@ compareBoard :: AnalyticResult -> SimulationResult -> HardwareResult -> BoardRes
   not a sum type that is constructed. `host_for` reads the board out of
   `package.json` and picks the `HostConfig` constructor, so the operator does
   not have to.
+- `StepInjection` is not quite all of what runs. The harness appends two steps
+  of its own to whatever a spec asked for (`lib/steps.py`): `REFERENCE` before
+  `Phase.CONVERT_TO_HARDWARE`, which writes the expected output the verify steps
+  compare against, and `MEMORY_PROBE` after `step_assign_ddr_weight_offsets`,
+  which records whether the design reaches off-chip. Both are facts about the
+  build the hypotheses need and neither is a deviation a spec may state, so they
+  are merged in at `_make_cfg` rather than being offered as knobs.
 - `runPackage` takes the *extracted* package, not the `BoardPackage` itself. The
   board runtime is a C extension and `zipimport` will not load one out of an
   archive, so `__main__.py` unpacks before it calls.

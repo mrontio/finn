@@ -34,9 +34,11 @@ from lib.config import (
 )
 from lib.report import (
     ANALYTIC_TOL,
+    SEMANTIC_TOL,
     UTILISATION_TOL,
     Agreed,
-    AnalyticPredictsSimulation,
+    AnalyticPredictsLatency,
+    AnalyticPredictsThroughput,
     AnalyticPredictsUtilisation,
     BuildHypothesis,
     Failed,
@@ -49,6 +51,7 @@ from lib.report import (
     differing_frames,
     drift,
     require,
+    used,
     within,
 )
 from lib.result import (
@@ -62,7 +65,12 @@ from lib.result import (
     _simulation,
     _stage,
 )
-from lib.steps import StepInjection, _before_with_reference, _injected, _resolve_steps
+from lib.steps import (
+    StepInjection,
+    _after_with_memory,
+    _before_with_reference,
+    _resolve_steps,
+)
 from qonnx.core.modelwrapper import ModelWrapper
 from typing import Callable, assert_never
 
@@ -111,7 +119,7 @@ def _make_cfg(
         generate_outputs=list(GENERATE_OUTPUTS),
         steps=steps,
         inject_steps_before=_before_with_reference(spec.injection, steps),
-        inject_steps_after=_injected(spec.injection.after),
+        inject_steps_after=_after_with_memory(spec.injection, steps),
         verify_steps=[CPPSIM, RTLSIM],
         verify_input_npy=verify_npy[0],
         verify_expected_output_npy=verify_npy[1],
@@ -220,35 +228,42 @@ def evaluate(hypothesis: BuildHypothesis, result: BenchmarkResult) -> Stage[Outc
     agreed or not -- a verdict nobody can check the arithmetic of is not worth
     carrying into the report.
     """
+
+    def cycle_claim(field: str, unit: str) -> Stage[Outcome]:
+        """The estimate against the simulation on one of the three cycle counts."""
+        estimated = getattr(require(result.analytic).cycles, field)
+        simulated = getattr(require(result.simulation).cycles, field)
+        evidence = "estimated %d %s, simulated %d (%s)" % (
+            estimated,
+            unit,
+            simulated,
+            drift(estimated, simulated),
+        )
+        return Produced(
+            Agreed(evidence) if within(estimated, simulated, ANALYTIC_TOL) else Refuted(evidence)
+        )
+
     try:
         match hypothesis:
             case FpsTarget(budget):
-                measured = require(result.simulation).cycles.steady_state
-                evidence = "%d cycles/frame simulated, %d allowed" % (measured, budget)
-                return Produced(Agreed(evidence) if measured <= budget else Refuted(evidence))
+                reached = require(result.simulation).cycles.steady_state
+                evidence = "%d cycles/frame simulated, %d allowed" % (reached, budget)
+                return Produced(Agreed(evidence) if reached <= budget else Refuted(evidence))
 
-            case AnalyticPredictsSimulation():
-                estimated = require(result.analytic).cycles.steady_state
-                simulated = require(result.simulation).cycles.steady_state
-                evidence = "estimated %d cycles/frame, simulated %d (%s)" % (
-                    estimated,
-                    simulated,
-                    drift(estimated, simulated),
-                )
-                return Produced(
-                    Agreed(evidence)
-                    if within(estimated, simulated, ANALYTIC_TOL)
-                    else Refuted(evidence)
-                )
+            case AnalyticPredictsThroughput():
+                return cycle_claim("steady_state", "cycles/frame")
+
+            case AnalyticPredictsLatency():
+                return cycle_claim("latency", "cycles of latency")
 
             case AnalyticPredictsUtilisation(resource):
-                estimated = getattr(require(result.analytic).utilisation, resource.value)
-                built = getattr(require(result.hardware).utilisation, resource.value)
+                estimated = used(require(result.analytic).utilisation, resource)
+                built = used(require(result.hardware).utilisation, resource)
                 if estimated is None or built is None:
                     raise StageFailed(
                         "%s: estimated %s, built %s" % (resource.value, estimated, built)
                     )
-                evidence = "%s: estimated %d, built %d (%s)" % (
+                evidence = "%s: estimated %g, built %g (%s)" % (
                     resource.value,
                     estimated,
                     built,
@@ -263,14 +278,24 @@ def evaluate(hypothesis: BuildHypothesis, result: BenchmarkResult) -> Stage[Outc
             case SimulationSemanticConservation():
                 cppsim = require(result.analytic).outputs
                 rtlsim = require(result.simulation).outputs
-                differ = differing_frames(cppsim, rtlsim)
+                differ = differing_frames(cppsim, rtlsim, SEMANTIC_TOL)
                 if differ is None:
                     return Produced(
                         Refuted("%d cppsim frames, %d rtlsim" % (len(cppsim), len(rtlsim)))
                     )
                 if differ:
-                    return Produced(Refuted("cppsim and rtlsim differ on frames %s" % differ))
-                return Produced(Agreed("%d frames, cppsim for rtlsim" % len(rtlsim)))
+                    return Produced(
+                        Refuted(
+                            "cppsim and rtlsim differ by more than %g%% on frames %s"
+                            % (100.0 * SEMANTIC_TOL, differ)
+                        )
+                    )
+                return Produced(
+                    Agreed(
+                        "%d frames, cppsim within %g%% of rtlsim"
+                        % (len(rtlsim), 100.0 * SEMANTIC_TOL)
+                    )
+                )
 
             case _:
                 assert_never(hypothesis)

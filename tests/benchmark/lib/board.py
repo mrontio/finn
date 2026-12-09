@@ -31,6 +31,7 @@ from .report import (
     BoardHypothesis,
     BoardResult,
     BoardSemanticConservation,
+    Failed,
     HardwareResult,
     Outcome,
     Produced,
@@ -235,6 +236,13 @@ def compare_board(
     signed off with. Converting either side to a frequency would mix that
     out-of-context fmax with the clock the shell actually implements, and be
     wrong in both directions.
+
+    That claim is also the one the design can take itself out of. rtlsim drives
+    a design's external memory interfaces from a model with no contention, no
+    refresh and no other master on the bus, so for a design that reaches
+    off-chip the simulated cycle count is not a prediction of the card's and
+    there is nothing to refute. Semantic conservation is not withdrawn with it:
+    where the weights were read from has no bearing on what the card computed.
     """
     measured, predicted = board.cycles.steady_state, simulation.cycles.steady_state
     throughput = (
@@ -262,7 +270,9 @@ def compare_board(
     return [
         Verdict(
             SimulationPredictsBoard(),
-            Produced(
+            Failed("the design reaches off-chip, which rtlsim does not model: " + throughput)
+            if hardware.external_memory
+            else Produced(
                 Agreed(throughput)
                 if within(measured, predicted, HARDWARE_TOL)
                 else Refuted(throughput)

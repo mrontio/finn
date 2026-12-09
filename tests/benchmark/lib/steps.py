@@ -10,16 +10,20 @@ injection keyed on a name that never runs, so anything unsound is rejected here
 rather than disappearing mid-build.
 """
 
+import json
 import numpy as np
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from qonnx.core.modelwrapper import ModelWrapper
+from qonnx.custom_op.registry import getCustomOp
 from typing import Any, Callable, Mapping
 
 from finn.builder.build_dataflow_config import DataflowBuildConfig
 from finn.builder.build_dataflow_phases import build_dataflow_phase_lookup
 from finn.builder.build_dataflow_steps import build_dataflow_step_lookup
 from finn.core.onnx_exec import execute_onnx
+from finn.util.fpgadataflow import is_fpgadataflow_node
 
 # --- the pipeline ----------------------------------------------------------
 
@@ -134,6 +138,62 @@ REFERENCE = Step("step_reference_output", _write_reference_output)
 REFERENCE_ANCHOR = Phase.CONVERT_TO_HARDWARE
 
 
+#: ``mem_mode`` values that put a layer's weights outside the accelerator.
+EXTERNAL_MEM_MODES = ("external", "external_mem", "dynamic")
+
+#: ``FINNLoop.mem_type`` values that stream a loop body's weights off-chip.
+EXTERNAL_MEM_TYPES = ("DDR", "HBM")
+
+#: What :func:`_record_external_memory` writes, under the build's report dir.
+EXTERNAL_MEMORY_REPORT = "external_memory.json"
+
+
+def _reaches_off_chip(node) -> bool:
+    """Whether this node's weights live outside the accelerator.
+
+    Two ways to say the same thing, because MLO says it differently: a layer
+    holding its own weights names a ``mem_mode``, where a ``FINNLoop`` names the
+    ``mem_type`` the bodies it rolls stream from.
+    """
+    inst = getCustomOp(node)
+    attrs = inst.get_nodeattr_types()
+    if "mem_mode" in attrs and inst.get_nodeattr("mem_mode") in EXTERNAL_MEM_MODES:
+        return True
+    return "mem_type" in attrs and inst.get_nodeattr("mem_type") in EXTERNAL_MEM_TYPES
+
+
+def _record_external_memory(model: ModelWrapper, cfg: DataflowBuildConfig) -> ModelWrapper:
+    """Write down whether the design reaches off-chip, and which layers do.
+
+    Read off the graph rather than declared in the spec: whether weights end up
+    in DDR is something the build decides -- ``step_assign_ddr_weight_offsets``
+    resolves an unset ``mem_type`` from the board -- and a `Config` field saying
+    otherwise would be a knob that could disagree with what was built.
+
+    Recorded here rather than compared here: the claim it bears on is
+    :class:`~lib.report.SimulationPredictsBoard`, which is decided on the card
+    out of :func:`lib.report.load_results`, hours and one machine away.
+    """
+    external = [
+        node.name
+        for node in model.graph.node
+        if is_fpgadataflow_node(node) and _reaches_off_chip(node)
+    ]
+    report = os.path.join(cfg.output_dir, "report")
+    os.makedirs(report, exist_ok=True)
+    with open(os.path.join(report, EXTERNAL_MEMORY_REPORT), "w") as out:
+        json.dump({"external": bool(external), "nodes": external}, out, indent=2)
+    return model
+
+
+#: Where the memory probe runs: the first point at which both facts are settled
+#: -- ``step_specialize_layers`` has chosen each layer's ``mem_mode`` and
+#: ``step_assign_ddr_weight_offsets`` has resolved every ``FINNLoop``'s
+#: ``mem_type`` -- and still before codegen bakes either into RTL.
+MEMORY_PROBE = Step("step_record_external_memory", _record_external_memory)
+MEMORY_ANCHOR = STOCK["step_assign_ddr_weight_offsets"]
+
+
 # --- resolving the step injection ------------------------------------------
 
 
@@ -234,11 +294,35 @@ def _injected(anchors: Mapping[Anchor, tuple[Step, ...]]) -> dict[str, list[Step
     }
 
 
+def _with_harness(
+    anchors: Mapping[Anchor, tuple[Step, ...]],
+    steps: list[Any],
+    anchor: Anchor,
+    harness: Step,
+    purpose: str,
+) -> dict[str, list[StepFn]]:
+    """A spec's injection map with one of the harness's own steps appended.
+
+    Appended rather than prepended: the spec's deviations are what the harness
+    is there to observe, so it looks at the graph they left behind.
+    """
+    name = _anchor_name(anchor)
+    if not _fires(name, steps):
+        raise ValueError(f"{name} does not run, so there is nowhere to {purpose}")
+    injected = _injected(anchors)
+    injected.setdefault(name, []).append(_callable(harness))
+    return injected
+
+
 def _before_with_reference(injection: StepInjection, steps: list[Any]) -> dict[str, list[StepFn]]:
     """The spec's ``before`` map, with the harness's reference step appended."""
-    anchor = _anchor_name(REFERENCE_ANCHOR)
-    if not _fires(anchor, steps):
-        raise ValueError(f"{anchor} does not run, so there is nowhere to take the reference output")
-    before = _injected(injection.before)
-    before.setdefault(anchor, []).append(_callable(REFERENCE))
-    return before
+    return _with_harness(
+        injection.before, steps, REFERENCE_ANCHOR, REFERENCE, "take the reference output"
+    )
+
+
+def _after_with_memory(injection: StepInjection, steps: list[Any]) -> dict[str, list[StepFn]]:
+    """The spec's ``after`` map, with the harness's memory probe appended."""
+    return _with_harness(
+        injection.after, steps, MEMORY_ANCHOR, MEMORY_PROBE, "record the memory the design reaches"
+    )
