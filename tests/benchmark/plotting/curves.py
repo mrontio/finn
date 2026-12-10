@@ -16,7 +16,6 @@ interpolated one: the gap is itself something worth seeing on a trend.
 """
 
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Callable, Literal
 
 from lib.archive import Archive, analytic, board, cycle_budget, facts, hardware, simulation
@@ -59,11 +58,12 @@ class PlotSpec:
 
     model: str
     title: str
-    x: list[datetime]
+    x: list[str]                       # commit hash (abbreviated), one per point
     series: list[Series]
     y_label: str
     y_scale: Literal["linear", "symlog"] = "linear"
     reference: "float | None" = None
+    reference_label: "str | None" = None  # annotates the reference line at the y-axis
 
 
 @dataclass(frozen=True)
@@ -176,7 +176,7 @@ def _series(points: list[HistoryPoint], sources: tuple[_Source, ...]) -> list[Se
 
 def build_plot_specs(model: str, points: list[HistoryPoint]) -> list[PlotSpec]:
     """One :class:`PlotSpec` per hypothesis, in the suite's own stated order."""
-    x = [point.when for point in points]
+    x = [point.commit[:7] for point in points]
     return [
         PlotSpec(
             model=model,
@@ -196,10 +196,8 @@ def fps_error_series(model: str, points: list[HistoryPoint]) -> PlotSpec:
     Percent error relative to ``cycle_budget(facts)``, scattered rather than
     lined: this is not a trend of a quantity but a per-commit, per-source
     reading of one -- Analytic, Simulation and Board each either side of 0%,
-    which is where the target itself sits. ``symlog`` and not ``log``: the
-    point of this axis is 0% in the middle with sign on both sides of it,
-    which only a log scale symmetric about zero can show while still
-    separating a 2% miss from a 200% one.
+    which is where the target itself sits, called out with a dashed line
+    annotated "0%" at the y-axis.
     """
     x, series_values = [], {"Analytic": [], "Simulation": [], "Board": []}
     reads = {label: _cycles_field(reader, "steady_state") for label, reader in (
@@ -210,7 +208,7 @@ def fps_error_series(model: str, points: list[HistoryPoint]) -> PlotSpec:
         if not isinstance(known, Produced):
             continue
         budget = cycle_budget(known.value)
-        x.append(point.when)
+        x.append(point.commit[:7])
         for label, read in reads.items():
             value = read(point.archive)
             series_values[label].append(None if value is None else 100.0 * (value - budget) / budget)
@@ -221,6 +219,7 @@ def fps_error_series(model: str, points: list[HistoryPoint]) -> PlotSpec:
         x=x,
         series=[Series(label=label, style="scatter", values=values) for label, values in series_values.items()],
         y_label="% error vs. target",
-        y_scale="symlog",
+        y_scale="linear",
         reference=0.0,
+        reference_label="0%",
     )

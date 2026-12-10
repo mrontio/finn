@@ -19,7 +19,6 @@ validated.
 import os
 
 import matplotlib
-import matplotlib.dates as mdates
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -74,11 +73,19 @@ def render(spec: PlotSpec, out_path: str) -> str:
     fig, ax = plt.subplots(figsize=(9, 5), facecolor=_SURFACE)
     ax.set_facecolor(_SURFACE)
 
+    x_pos = list(range(len(spec.x)))
     for series in spec.series:
-        _plot_series(ax, spec.x, series)
+        _plot_series(ax, x_pos, series)
 
     if spec.reference is not None:
-        ax.axhline(spec.reference, color=_BASELINE, linewidth=1.0, linestyle=":", zorder=1)
+        line_style = "--" if spec.reference_label else ":"
+        ax.axhline(spec.reference, color=_BASELINE, linewidth=1.2, linestyle=line_style, zorder=1)
+        if spec.reference_label:
+            ax.annotate(
+                spec.reference_label, xy=(0, spec.reference), xycoords=("axes fraction", "data"),
+                xytext=(-8, 0), textcoords="offset points", ha="right", va="center",
+                color=_INK_SECONDARY, fontsize=9, annotation_clip=False,
+            )
 
     ax.set_yscale(spec.y_scale)
     ax.set_title("%s -- %s" % (spec.model, spec.title), color=_INK_PRIMARY, fontsize=13, loc="left")
@@ -91,8 +98,8 @@ def render(spec: PlotSpec, out_path: str) -> str:
     ax.spines["left"].set_color(_BASELINE)
     ax.spines["bottom"].set_color(_BASELINE)
     ax.tick_params(colors=_INK_MUTED)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
-    fig.autofmt_xdate(rotation=30, ha="right")
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(spec.x, rotation=30, ha="right")
 
     # One series needs no legend box -- the title already names it.
     if len(spec.series) > 1:

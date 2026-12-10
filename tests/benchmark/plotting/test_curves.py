@@ -127,8 +127,9 @@ def test_fps_error_series_is_a_percentage_either_side_of_zero(tmp_path):
     # cycle_budget = clock_period_ns * target_fps' cycle budget; steady=100 vs whatever budget comes out.
     points = [_point(_archive(tmp_path, "a", steady=100), datetime(2026, 1, 1, tzinfo=timezone.utc))]
     spec = curves.fps_error_series("model", points)
-    assert spec.y_scale == "symlog"
+    assert spec.y_scale == "linear"
     assert spec.reference == 0.0
+    assert spec.reference_label == "0%"
     assert {series.label for series in spec.series} == {"Analytic", "Simulation", "Board"}
     assert all(series.style == "scatter" for series in spec.series)
     board_series = next(s for s in spec.series if s.label == "Board")
