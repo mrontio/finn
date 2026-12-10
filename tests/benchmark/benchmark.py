@@ -21,6 +21,7 @@ what comes back, :mod:`lib.archive` for where it goes, :mod:`lib.judge` for
 what it means.
 """
 
+import importlib
 import numpy as np
 import os
 from dataclasses import dataclass, field
@@ -59,6 +60,29 @@ class BenchmarkSpec:
     onnx: Callable[[], ModelWrapper]
     config: Config
     injection: StepInjection = field(default_factory=StepInjection)
+
+
+def discover() -> list[BenchmarkSpec]:
+    """Every ``tests/benchmark/<model>/__init__.py`` that exports a spec.
+
+    A directory holding one network exports ``SPEC``; one holding a family of
+    them -- the BNN-PYNQ topologies, a model built for two boards -- exports
+    ``SPECS`` instead. Both are read, so neither kind of directory has to
+    pretend to be the other.
+
+    Here rather than in the test module because ``bench.py`` builds the same
+    specs from a command line: a second list of the models would be a list that
+    could disagree with this one about which ones there are.
+    """
+    root = os.path.dirname(os.path.abspath(__file__))
+    specs = []
+    for entry in sorted(os.listdir(root)):
+        if not os.path.isfile(os.path.join(root, entry, "__init__.py")):
+            continue
+        module = importlib.import_module(entry)
+        declared = getattr(module, "SPECS", None) or [getattr(module, "SPEC", None)]
+        specs.extend(spec for spec in declared if isinstance(spec, BenchmarkSpec))
+    return specs
 
 
 def _make_cfg(

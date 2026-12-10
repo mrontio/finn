@@ -186,8 +186,10 @@ used   :: Utilisation -> Resource -> Maybe Double
 --- Result types
 data AnalyticResult   = AnalyticResult Cycles Utilisation Outputs
 data SimulationResult = SimulationResult Cycles Outputs
--- Bool flags if external memory is used
-data HardwareResult   = HardwareResult Utilisation AchievedClock WorstNegativeSlack Bool
+-- What synthesis produced, and only that: `externalMemory` is a Fact, read off
+-- the graph long before Vivado ran, and a fact carried on a result set is one
+-- that disappears when the set fails to read.
+data HardwareResult   = HardwareResult Utilisation AchievedClock WorstNegativeSlack
 data BoardResult      = BoardResult Cycles Outputs
 
 -- Tests (Hypotheses)
@@ -224,8 +226,9 @@ data Verdict h = Verdict h (Stage Outcome)
 --- The build leg: one FINN build, read into the archive the other two legs
 --- write into. A path and not a record, because the evidence has to outlive
 --- the process that asked for it.
-benchmark    :: BenchmarkSpec -> FilePath -> IO Archive
+benchmark    :: BenchmarkSpec -> FilePath -> Force -> IO Archive
 ingest       :: BenchmarkSpec -> BuildDir -> FilePath -> ReturnCode -> IO Archive
+discover     :: IO [BenchmarkSpec]                -- every model directory's spec
 sources      :: Map Artifact RelPath              -- where FINN leaves each thing
 deployment   :: Board -> Map Artifact RelPath     -- what each shell build owes
 
@@ -235,6 +238,11 @@ deployment   :: Board -> Map Artifact RelPath     -- what each shell build owes
 evaluate     :: Hypothesis -> Archive -> Stage Outcome
 verdicts     :: Archive -> [Verdict Hypothesis]
 judge        :: Archive -> IO FilePath            -- writes and declares report.json
+--- Which archive the judge was pointed at: a directory is judged where it is,
+--- and a `<name>_run.zip` is merged onto the `<name>/` beside it. Only the
+--- card's fragment and the `board/` it declares cross, and `buildId` is
+--- compared before a byte of either is trusted.
+archiveFor   :: FilePath -> FilePath -> IO Archive
 
 --- The zip: a zip is the transport encoding of an archive directory and
 --- nothing more. What the card runs is staged *into* the directory first, so

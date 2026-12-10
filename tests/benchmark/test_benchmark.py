@@ -12,12 +12,13 @@ still reports a verdict on all the others.
 
 import pytest
 
+import bench
 import hashlib
-import importlib
 import json
 import numpy as np
 import os
 import shutil
+import sys
 import zipfile
 from boards.v80.execute import _xfer_config
 from lib.archive import (
@@ -125,28 +126,9 @@ from qonnx.util.basic import qonnx_make_model
 from types import SimpleNamespace
 from typing import Any, TypeVar, assert_never, get_args
 
-from benchmark import BenchmarkSpec, benchmark
+from benchmark import BenchmarkSpec, benchmark, discover
 
 T = TypeVar("T")
-
-
-def discover() -> list[BenchmarkSpec]:
-    """Every ``tests/benchmark/<model>/__init__.py`` that exports a spec.
-
-    A directory holding one network exports ``SPEC``; one holding a family of
-    them -- the BNN-PYNQ topologies, a model built for two boards -- exports
-    ``SPECS`` instead. Both are read, so neither kind of directory has to
-    pretend to be the other.
-    """
-    root = os.path.dirname(os.path.abspath(__file__))
-    specs = []
-    for entry in sorted(os.listdir(root)):
-        if not os.path.isfile(os.path.join(root, entry, "__init__.py")):
-            continue
-        module = importlib.import_module(entry)
-        declared = getattr(module, "SPECS", None) or [getattr(module, "SPEC", None)]
-        specs.extend(spec for spec in declared if isinstance(spec, BenchmarkSpec))
-    return specs
 
 
 def expect(stage: Stage[T]) -> T:
@@ -167,6 +149,24 @@ def assert_agreed(stage: Stage[Outcome]) -> None:
     """
     outcome = expect(stage)
     assert isinstance(outcome, Agreed), render(outcome.evidence)
+
+
+def assert_decided(hypothesis: Hypothesis, archive: Archive) -> None:
+    """One hypothesis over one archive, decided or skipped for want of evidence.
+
+    Absent evidence skips and unreadable evidence fails, which is the one place
+    pytest and ``report.json`` differ: the record has to *state* that the card
+    has not run, while a build host going red over a card that has not run yet
+    would report a failure the numbers never alleged. A set that was written
+    and will not read is a defect either way.
+    """
+    absent = missing(hypothesis, archive)
+    if absent:
+        pytest.skip(
+            "%s needs %s, which no leg of this archive wrote"
+            % (name(hypothesis), ", ".join(result.value for result in absent))
+        )
+    assert_agreed(evaluate(hypothesis, archive))
 
 
 # --- the harness itself ----------------------------------------------------
@@ -384,13 +384,10 @@ def _cycles(steady: int, latency: int | None) -> Cycles:
     return Cycles(total=steady * 2, latency=steady if latency is None else latency, steady_state=steady)
 
 
-def _hardware_result(external_memory: bool = False, **utilisation) -> HardwareResult:
+def _hardware_result(**utilisation) -> HardwareResult:
     totals = dict(lut=1050, ff=2000, bram=11, uram=0, dsp=4) | utilisation
     return HardwareResult(
-        utilisation=Utilisation(**totals),
-        achieved_clock_mhz=250.0,
-        wns_ns=1.0,
-        external_memory=external_memory,
+        utilisation=Utilisation(**totals), achieved_clock_mhz=250.0, wns_ns=1.0
     )
 
 
@@ -1048,7 +1045,9 @@ def _on_the_card(tmp_path, board="VCK190", backend=None, **kwargs) -> tuple[str,
     """A built archive carried to a card and run. The two zips, in order."""
     root = ingest(_spec(board), _build_tree(tmp_path / "build", board), str(tmp_path / "a"))
     stage_harness(root, board)
-    package = pack(root, str(tmp_path / "model.zip"))
+    # beside the archive, as ``benchmark`` packs it: the judge finds the two
+    # halves by name, and a zip somewhere else is a pair that cannot be rejoined
+    package = pack(root, root + ".zip")
     out = board_run(
         package,
         PynqHost(),
@@ -1072,7 +1071,7 @@ def test_the_card_packs_its_answer_beside_what_it_was_given(tmp_path):
     every verdict has to stay re-derivable from.
     """
     package, out = _on_the_card(tmp_path)
-    assert out == run_path(package) == str(tmp_path / "model_run.zip")
+    assert out == run_path(package) == str(tmp_path / "a" / "model_run.zip")
     assert os.path.isfile(out)
 
     before = _digest(package)
@@ -1442,6 +1441,99 @@ def test_the_package_re_points_the_shells_config(tmp_path):
     assert rewritten.splitlines()[1:] == source.read_text().splitlines()[1:]
 
 
+# --- the judge leg: one archive, nine verdicts -----------------------------
+
+
+def test_the_judge_merges_the_card_onto_the_build(tmp_path):
+    """The two halves meet by name, and only the card's leg crosses.
+
+    The run zip holds the build's evidence too -- it is the archive it was cut
+    from -- but it was sent home without a deployment. Unpacking the whole of
+    it over the build would replace the build's own declaration with that
+    pruned copy, so only ``manifest.board.json`` and the ``board/`` it declares
+    come across.
+    """
+    _, out = _on_the_card(tmp_path)
+    merged = bench.archive_for(out, str(tmp_path / "work"))
+
+    assert present(merged) == set(ResultSet)
+    assert set(merged.fragments) == {"build", "board"}
+    assert isinstance(resolve(merged, Artifact(Kind.DEPLOYMENT_BITSTREAM)), Produced)
+    assert expect(board_of(merged)).cycles == Cycles(600, 120, 160)
+
+
+def test_a_card_that_ran_a_different_build_is_caught_by_name(tmp_path):
+    """Before a byte of anything else is trusted.
+
+    Two archives that agree about nothing else still both hold a ``facts.json``
+    and a ``board/``, so the only thing standing between a mismatched pair and
+    a plausible-looking verdict is the identifier the build wrote.
+    """
+    _, out = _on_the_card(tmp_path)
+    facts_path = tmp_path / "a" / "model" / "facts.json"
+    stated = json.loads(facts_path.read_text()) | {"build_id": "0000deadbeef"}
+    facts_path.write_text(json.dumps(stated))
+
+    with pytest.raises(ValueError) as mismatched:
+        bench.archive_for(out, str(tmp_path / "work"))
+    assert "0000deadbeef" in str(mismatched.value)
+
+
+def test_the_judge_never_runs_the_tolerances_that_travelled(tmp_path):
+    """One set of tolerances decides a run, and they are this repository's.
+
+    An archive carries a copy of ``lib`` so the card can run without one. If
+    the judge imported *that* copy, a run would be decided by whatever
+    tolerances were current on the day it was built -- and an archive would be
+    able to decide its own verdicts.
+    """
+    _, out = _on_the_card(tmp_path)
+    work = str(tmp_path / "work")
+    before = list(sys.path)
+
+    merged = bench.archive_for(out, work)
+    judge(merged)
+
+    assert sys.path == before
+    assert not any(os.path.abspath(entry) == os.path.abspath(work) for entry in sys.path)
+    assert not any(os.path.abspath(entry) == os.path.abspath(merged.root) for entry in sys.path)
+    # the travelled copy is there to be shadowed by, which is what makes it a hazard
+    assert os.path.isfile(os.path.join(merged.root, "lib", "report.py"))
+
+
+def test_the_report_states_every_hypothesis_including_the_withdrawn(tmp_path):
+    """Nine entries whatever the archive holds, and an exit status that sums them."""
+    _, out = _on_the_card(tmp_path)
+    code = bench.main(["judge", out, "--work", str(tmp_path / "work")])
+    report = json.loads((tmp_path / "work" / "model" / "report.json").read_text())
+
+    assert len(report["verdicts"]) == len(HYPOTHESES)
+    assert sorted(report["present"]) == sorted(result.value for result in ResultSet)
+    assert code == (1 if any(v["state"] == "refuted" for v in report["verdicts"]) else 0)
+
+
+def test_a_build_only_archive_is_judged_and_says_what_it_has_not_got(tmp_path):
+    """``report.json`` records the absence; only pytest skips it.
+
+    The record has to state that the card has not run -- a report that listed
+    only the hypotheses it could decide would be silent about the five it
+    could not.
+    """
+    root = ingest(_spec("VCK190"), _build_tree(tmp_path / "build"), str(tmp_path / "a"))
+    bench.main(["judge", root])
+    report = json.loads((tmp_path / "a" / "model" / "report.json").read_text())
+
+    assert report["present"] == ["analytic", "simulation", "hardware"]
+    withdrawn = {v["hypothesis"] for v in report["verdicts"] if "board result" in v["said"]}
+    assert withdrawn == {
+        "fps_target",
+        "analytic_predicts_throughput",
+        "analytic_predicts_latency",
+        "simulation_predicts_board",
+        "board_semantic_conservation",
+    }
+
+
 # --- the hypotheses --------------------------------------------------------
 #
 # One hypothesis per test. pytest has no soft assertion -- the first ``assert``
@@ -1457,11 +1549,27 @@ def _build(spec: BenchmarkSpec, archives: str) -> Archive:
         spec.onnx()
     except (FileNotFoundError, AssertionError) as missing:
         pytest.skip("run models/download_models.sh: %s" % missing)
-    return open_archive(benchmark(spec, archives))
+    return open_archive(benchmark(spec, archives, force=True))
 
 
 @pytest.fixture(scope="session")
-def built(tmp_path_factory):
+def archives(request, tmp_path_factory) -> str:
+    """Where this session's archives are built.
+
+    ``--archives`` or ``$BENCH_ARCHIVES`` when the evidence is to outlive the
+    run -- which is what carrying it to a card and judging it later needs --
+    and a session temporary directory when it is not, so the default costs
+    nobody a stale directory they have to remember to empty.
+    """
+    named = request.config.getoption("--archives")
+    if named is None:
+        return str(tmp_path_factory.mktemp("archives"))
+    os.makedirs(named, exist_ok=True)
+    return os.path.abspath(named)
+
+
+@pytest.fixture(scope="session")
+def built(archives):
     """``built(spec)`` -> the one :class:`Archive` for that model.
 
     A build is hours of synthesis and every hypothesis reads the same one, so it
@@ -1470,7 +1578,6 @@ def built(tmp_path_factory):
     parametrised fixture, so the number of builds cannot depend on the order
     pytest happens to run the hypotheses in.
     """
-    archives = str(tmp_path_factory.mktemp("archives"))
     cache: dict[str, Archive | BaseException] = {}
 
     def run(spec: BenchmarkSpec) -> Archive:
@@ -1515,19 +1622,19 @@ def test_fps_target(spec, built):
     it wants a ``target_fps`` it can meet or a ``StepInjection`` that gets it
     there -- not a budget quietly widened until it passed.
     """
-    assert_agreed(evaluate(FpsTarget(), built(spec)))
+    assert_decided(FpsTarget(), built(spec))
 
 
 @hypothesis
 def test_analytic_throughput_correspondence(spec, built):
     """[Analytical Throughput Correspondence] the estimate predicts the cycles/frame."""
-    assert_agreed(evaluate(AnalyticPredictsThroughput(), built(spec)))
+    assert_decided(AnalyticPredictsThroughput(), built(spec))
 
 
 @hypothesis
 def test_analytic_latency_correspondence(spec, built):
     """[Analytical Latency Correspondence] the estimate predicts the fill cycles."""
-    assert_agreed(evaluate(AnalyticPredictsLatency(), built(spec)))
+    assert_decided(AnalyticPredictsLatency(), built(spec))
 
 
 @pytest.mark.parametrize("resource", ESTIMATED, ids=lambda r: r.value)
@@ -1544,10 +1651,33 @@ def test_utilisation_correspondence(spec, resource, built):
     generated, so the DMA engines and the shell around them are left out of the
     built side by :func:`lib.result._accelerator`.
     """
-    assert_agreed(evaluate(AnalyticPredictsUtilisation(resource), built(spec)))
+    assert_decided(AnalyticPredictsUtilisation(resource), built(spec))
 
 
 @hypothesis
 def test_semantic_conservation(spec, built):
     """[Semantic Conservation] cppsim and rtlsim agree within 10%, frame for frame."""
-    assert_agreed(evaluate(SimulationSemanticConservation(), built(spec)))
+    assert_decided(SimulationSemanticConservation(), built(spec))
+
+
+@hypothesis
+def test_simulation_predicts_board(spec, built):
+    """[Simulation Predicts Board] rtlsim's cycles/frame predict the card's.
+
+    Skipped until the card has run: the archive is built here and measured a
+    machine away, and the build host has nothing to say about a leg that has
+    not happened. Withdrawn rather than refuted when the design reaches
+    off-chip -- rtlsim drives DDR from a model of memory the card has not got.
+    """
+    assert_decided(SimulationPredictsBoard(), built(spec))
+
+
+@hypothesis
+def test_board_semantic_conservation(spec, built):
+    """[Board Semantic Conservation] the card reproduces rtlsim's frames exactly.
+
+    No tolerance: the card was given rtlsim's own inputs to reproduce, not to
+    approximate, and a bit that moved between the simulation and the silicon is
+    a defect in one of them.
+    """
+    assert_decided(BoardSemanticConservation(), built(spec))

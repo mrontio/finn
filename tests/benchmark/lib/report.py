@@ -139,11 +139,6 @@ class HardwareResult:
     #: Negative means the design missed the clock it was constrained to; the
     #: fmax above is that slack read back as a frequency.
     wns_ns: float
-    #: Whether the built accelerator reaches off-chip -- weights streamed from
-    #: DDR or HBM, or a layer whose ``mem_mode`` puts its memory outside it.
-    #: :class:`SimulationPredictsBoard` is withdrawn when it does: rtlsim drives
-    #: those interfaces from a model of memory the card does not have.
-    external_memory: bool
 
 
 @dataclass(frozen=True)

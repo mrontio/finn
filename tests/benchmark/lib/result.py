@@ -205,14 +205,13 @@ def _simulation(at: Resolver, outputs: Outputs) -> SimulationResult:
     )
 
 
-def _hardware(at: Resolver, external_memory: bool) -> HardwareResult:
+def _hardware(at: Resolver) -> HardwareResult:
     resources = _load(at(Artifact(Kind.POST_SYNTH_RESOURCES)))
     timing = _load(at(Artifact(Kind.OOC_SYNTH_AND_TIMING)))
     return HardwareResult(
         utilisation=_utilisation(_accelerator(resources)),
         achieved_clock_mhz=float(timing["fmax_mhz"]),
         wns_ns=float(timing["WNS"]),
-        external_memory=external_memory,
     )
 
 
@@ -467,7 +466,7 @@ def ingest(spec, output_dir: str, archives: str, returncode: int = 0, force: boo
     manifest |= _set(
         root,
         ResultSet.HARDWARE,
-        _stage(lambda: _hardware(at, external_memory), returncode),
+        _stage(lambda: _hardware(at), returncode),
         dump_hardware,
     )
     manifest |= _deployed(output_dir, root, device.board)

@@ -518,11 +518,12 @@ def simulation(archive: Archive) -> Stage[SimulationResult]:
 
 
 def hardware(archive: Archive) -> Stage[HardwareResult]:
-    """The synthesised design, with the one fact about it that is not synthesis'.
+    """What synthesis produced, and only that.
 
-    ``external_memory`` comes off ``facts.json`` rather than out of
-    ``hardware/``: the build read it off the graph long before Vivado ran, and
-    the hypothesis it withdraws is the card's, which has no synthesis report.
+    ``external_memory`` is not here: the build read it off the graph long
+    before Vivado ran, the hypothesis it withdraws is the card's -- which has
+    no synthesis report -- and a fact carried on a result set is a fact that
+    disappears when the set fails to read.
     """
 
     def read() -> HardwareResult:
@@ -531,7 +532,6 @@ def hardware(archive: Archive) -> Stage[HardwareResult]:
             utilisation=Utilisation(**payload["utilisation"]),
             achieved_clock_mhz=float(payload["achieved_clock_mhz"]),
             wns_ns=float(payload["wns_ns"]),
-            external_memory=require(facts(archive)).external_memory,
         )
 
     return _reading("the hardware result", read)
