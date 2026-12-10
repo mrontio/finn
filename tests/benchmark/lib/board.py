@@ -4,14 +4,15 @@
 """The zip: what the build sends, and what the card does with it.
 
 ``benchmark`` ends at a :class:`BoardPackage`. The machine holding the card has
-no FINN, no build directory and no copy of this suite, so everything the two
-board hypotheses need travels inside the archive: the bitstream, the runtime
-that executes it, the frames to push through it, and the three results in
-``results/`` that say what it should have done.
+no FINN, no build directory and no copy of this suite, so everything the card
+needs travels inside the archive: the bitstream, the runtime that executes it,
+the frames to push through it, and the three results in ``results/`` that say
+what it should have done.
 
-Nothing carries a :class:`~lib.report.BoardResult` back. The card's report is
-its own output, which is why :func:`run_package` is reachable only from the
-``__main__.py`` staged into the package and never from :mod:`benchmark`.
+The card measures and does not judge: :func:`run_package` returns a
+:class:`~lib.report.BoardResult` and nothing more, because every hypothesis is
+a claim about an archive holding all four result sets and :mod:`lib.judge`
+reaches them back at the repo.
 
 Like :mod:`lib.report`, and for the same reason, nothing here imports FINN.
 """
@@ -24,29 +25,13 @@ import zipfile
 from dataclasses import dataclass
 
 from .report import (
-    BOARD_CYCLES,
-    FRAME_DRIFT,
-    HARDWARE_TOL,
     RESULTS_DIR,
-    Agreed,
     AnalyticResult,
-    BoardHypothesis,
     BoardResult,
-    BoardSemanticConservation,
-    Evidence,
-    Failed,
     HardwareResult,
-    Produced,
-    Refuted,
-    SimulationPredictsBoard,
     SimulationResult,
-    Verdict,
-    differing_frames,
     dump_results,
     load_results,
-    max_relative_drift,
-    render,
-    within,
 )
 
 # --- the two machines ------------------------------------------------------
@@ -97,12 +82,6 @@ BatchSize = int
 @dataclass(frozen=True)
 class BoardPackage:
     path: str
-
-
-@dataclass(frozen=True)
-class BoardReport:
-    result: BoardResult
-    verdicts: list[Verdict[BoardHypothesis]]
 
 
 #: The boards whose shell flow is their own, and the module that drives each
@@ -223,84 +202,12 @@ def host_for(root: str, pci_bus: str, queue_max: int) -> HostConfig:
     return V80Host(pci_bus=pci_bus, queue_max=queue_max) if board == "V80" else PynqHost()
 
 
-def compare_board(
-    analytic: AnalyticResult,
-    simulation: SimulationResult,
-    hardware: HardwareResult,
-    board: BoardResult,
-) -> list[Verdict[BoardHypothesis]]:
-    """Two hypotheses about what the card did, one verdict each.
+def run_package(root: str, host: HostConfig, batch_size: BatchSize) -> BoardResult:
+    """Run the extracted package on the card and return what it measured.
 
-    ``analytic`` is not compared against: the estimate's job was to predict the
-    simulation, and it was judged on that on the build machine. It travels so
-    the evidence can name what was expected end to end.
-
-    Both sides of the throughput claim are cycle counts, so neither
-    ``achieved_clock_mhz`` nor ``wns_ns`` enters the comparison -- they are
-    reported as the fmax the design was signed off at and the slack it was
-    signed off with. Converting either side to a frequency would mix that
-    out-of-context fmax with the clock the shell actually implements, and be
-    wrong in both directions.
-
-    That claim is also the one the design can take itself out of. rtlsim drives
-    a design's external memory interfaces from a model with no contention, no
-    refresh and no other master on the bus, so for a design that reaches
-    off-chip the simulated cycle count is not a prediction of the card's and
-    there is nothing to refute. Semantic conservation is not withdrawn with it:
-    where the weights were read from has no bearing on what the card computed.
-    """
-    measured, predicted = board.cycles.steady_state, simulation.cycles.steady_state
-    throughput = Evidence(
-        BOARD_CYCLES,
-        measured=measured,
-        reference=predicted,
-        unit="cycles/frame",
-        tolerance=HARDWARE_TOL,
-        note="estimated %d, fmax %.1f MHz (WNS %.3f ns)"
-        % (analytic.cycles.steady_state, hardware.achieved_clock_mhz, hardware.wns_ns),
-    )
-
-    differ = differing_frames(simulation.outputs, board.outputs)
-    if differ is None:
-        note = "%d rtlsim frames, %d from the board" % (
-            len(simulation.outputs),
-            len(board.outputs),
-        )
-    elif differ:
-        note = "rtlsim and the board differ on frames %s" % differ
-    else:
-        note = "%d frames, rtlsim for rtlsim" % len(board.outputs)
-    frames = Evidence(
-        FRAME_DRIFT,
-        measured=max_relative_drift(board.outputs, simulation.outputs),
-        unit="relative drift",
-        tolerance=0.0,
-        note=note,
-    )
-
-    return [
-        Verdict(
-            SimulationPredictsBoard(),
-            Failed(
-                "the design reaches off-chip, which rtlsim does not model: "
-                + render(throughput)
-            )
-            if hardware.external_memory
-            else Produced(
-                Agreed(throughput)
-                if within(measured, predicted, HARDWARE_TOL)
-                else Refuted(throughput)
-            ),
-        ),
-        Verdict(
-            BoardSemanticConservation(),
-            Produced(Agreed(frames) if differ == [] else Refuted(frames)),
-        ),
-    ]
-
-
-def run_package(root: str, host: HostConfig, batch_size: BatchSize) -> BoardReport:
-    """Run the extracted package on the card and judge what came back.
+    No verdict: every hypothesis is a claim about an archive holding all four
+    result sets, and the card holds one of them. :mod:`lib.judge` reaches them
+    back at the repo, which is also what keeps one set of tolerances over a run.
 
     ``root`` is the *extracted* package, not the zip: ``v80_rt`` is a C
     extension and ``zipimport`` will not load one out of an archive.
@@ -308,5 +215,4 @@ def run_package(root: str, host: HostConfig, batch_size: BatchSize) -> BoardRepo
     package = package_json(root)
     analytic, simulation, hardware = load_results(os.path.join(root, RESULTS_DIR))
     backend = importlib.import_module(package["backend"])
-    board = backend.execute(os.path.join(root, "deployment"), host, batch_size)
-    return BoardReport(board, compare_board(analytic, simulation, hardware, board))
+    return backend.execute(os.path.join(root, "deployment"), host, batch_size)

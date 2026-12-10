@@ -345,10 +345,32 @@ def present(archive: Archive) -> set[ResultSet]:
     }
 
 
+def declared(archive: Archive, result_set: ResultSet) -> bool:
+    """Whether any leg claimed to have written this set, however it read.
+
+    Weaker than :func:`present` on purpose. "Nobody wrote a board result" and
+    "the board result is there and would not parse" are different things to
+    report, and a hypothesis that collapsed them would answer a build with a
+    broken estimate the way it answers a card that has not run yet.
+    """
+    return any(
+        any(part in fragment for fragment in archive.fragments.values())
+        for part in CONTENTS[result_set]
+    )
+
+
 def missing(hypothesis, archive: Archive) -> list[ResultSet]:
-    """What ``hypothesis`` needs and this archive has not got, in matrix order."""
-    have = present(archive)
-    return [result_set for result_set in requires(hypothesis) if result_set not in have]
+    """What ``hypothesis`` needs and no leg of this archive wrote, in matrix order.
+
+    Declaration, not resolution: a set that was written and will not read is
+    reported by the reader that could not read it, naming what went wrong,
+    rather than by this.
+    """
+    return [
+        result_set
+        for result_set in requires(hypothesis)
+        if not declared(archive, result_set)
+    ]
 
 
 # --- writers ----------------------------------------------------------------

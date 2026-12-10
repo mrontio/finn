@@ -1,27 +1,27 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""``benchmark(spec) -> BenchmarkResult``: one FINN build, four things to judge.
+"""``benchmark(spec, archives) -> FilePath``: one FINN build, read into an archive.
 
 A model directory contributes a :class:`BenchmarkSpec` and nothing else. This
-module turns one into a ``DataflowBuildConfig``, runs the build, hands the
-output directory to :mod:`lib.result` to be read back, and -- for a board whose
-shell flow is its own -- zips the lot into something the card can run.
+module turns one into a ``DataflowBuildConfig``, runs the build, and hands the
+output directory to :func:`lib.result.ingest`, which reads it into the archive
+the other two legs go on to write into.
 
-:func:`evaluate` is the other half: a verdict on one build hypothesis, from that
-same result. The two board hypotheses are not reachable from here; they are
-asserted on the machine holding the card, by the package.
+The verdicts are not reached here, and neither are they returned. Every
+hypothesis is a claim about an archive holding all four result sets and this
+leg produces three of them, so what ``benchmark`` returns is a path and not a
+record: the evidence outlives the pytest session that asked for it.
 
 The pieces live next door: :mod:`lib.config` for what a spec may ask for,
 :mod:`lib.steps` for the pipeline it may deviate from, :mod:`lib.result` for
-what comes back, :mod:`lib.board` for the zip, :mod:`lib.report` for what a
-number means, :mod:`lib.util` for the helpers a model directory uses.
+what comes back, :mod:`lib.archive` for where it goes, :mod:`lib.judge` for
+what it means.
 """
 
 import numpy as np
 import os
 from dataclasses import dataclass, field
-from lib.board import BoardPackage, Deployment, backend_for, package_board
 from lib.config import (
     CPPSIM,
     GENERATE_OUTPUTS,
@@ -32,44 +32,7 @@ from lib.config import (
     NodeRef,
     VerificationInput,
 )
-from lib.report import (
-    ANALYTIC_CYCLES,
-    ANALYTIC_TOL,
-    FPS_TARGET,
-    FRAME_DRIFT,
-    SEMANTIC_TOL,
-    UTILISATION,
-    UTILISATION_TOL,
-    Agreed,
-    AnalyticPredictsLatency,
-    AnalyticPredictsThroughput,
-    AnalyticPredictsUtilisation,
-    BuildHypothesis,
-    Evidence,
-    Failed,
-    FpsTarget,
-    Outcome,
-    Produced,
-    Refuted,
-    SimulationSemanticConservation,
-    StageFailed,
-    differing_frames,
-    max_relative_drift,
-    require,
-    used,
-    within,
-)
-from lib.result import (
-    AnalyticResult,
-    HardwareResult,
-    SimulationResult,
-    Stage,
-    _analytic,
-    _deployment,
-    _hardware,
-    _simulation,
-    _stage,
-)
+from lib.result import ingest
 from lib.steps import (
     StepInjection,
     _after_with_memory,
@@ -92,22 +55,6 @@ class BenchmarkSpec:
     onnx: Callable[[], ModelWrapper]
     config: Config
     injection: StepInjection = field(default_factory=StepInjection)
-
-
-@dataclass(frozen=True)
-class BenchmarkResult:
-    """What the build claimed, simulated, synthesised and shipped.
-
-    The fourth is not a fourth set of numbers: the board's numbers do not exist
-    yet and will never come back here. It is the zip that lets the card produce
-    them, and ``Failed`` on it means the package could not be built -- a board
-    with no backend, or a shell build that left a piece out.
-    """
-
-    analytic: Stage[AnalyticResult]
-    simulation: Stage[SimulationResult]
-    hardware: Stage[HardwareResult]
-    package: Stage[BoardPackage]
 
 
 def _make_cfg(
@@ -170,39 +117,13 @@ def _write_verification(verification: VerificationInput, output_dir: str) -> tup
     return paths
 
 
-def _package(
-    spec: BenchmarkSpec,
-    output_dir: str,
-    analytic: Stage[AnalyticResult],
-    simulation: Stage[SimulationResult],
-    hardware: Stage[HardwareResult],
-) -> BoardPackage:
-    """Zip the deployment together with the three results it is judged against.
+def benchmark(spec: BenchmarkSpec, archives: str, force: bool = False) -> str:
+    """Build ``spec`` into ``<archives>/<name>/``. Returns the archive's path.
 
-    All three are required: the package exists to let the card compare itself
-    against them, and one that travels without them can only report what it
-    measured. :func:`lib.report.require` turns a missing one into the
-    ``Failed`` :func:`lib.result._stage` reports.
-    """
-    device = spec.config.device
-    if backend_for(device.board) is None:
-        raise ValueError("%s has no board backend: nothing to package" % device.board)
-    deployment = Deployment(
-        name=spec.name,
-        board=device.board,
-        directory=_deployment(output_dir, device.board),
-        clock_period_ns=device.clock_period_ns,
-    )
-    return package_board(
-        deployment, require(analytic), require(simulation), require(hardware)
-    )
-
-
-def benchmark(spec: BenchmarkSpec) -> BenchmarkResult:
-    """Build ``spec`` and read back what FINN claimed, simulated and synthesised.
-
-    The build lands in a fresh directory under ``FINN_BUILD_DIR``; its path is in
-    the log line FINN prints as it starts.
+    The build itself lands in a fresh directory under ``FINN_BUILD_DIR``, whose
+    path is in the log line FINN prints as it starts -- and which is scratch.
+    What the hypotheses need is copied out of it by :func:`lib.result.ingest`,
+    into a directory the card and the judge can be given.
     """
     output_dir = make_build_dir("benchmark_%s_" % spec.name)
     model_file = os.path.join(output_dir, "model.onnx")
@@ -210,103 +131,4 @@ def benchmark(spec: BenchmarkSpec) -> BenchmarkResult:
     verify_npy = _write_verification(spec.config.verification, output_dir)
 
     returncode = build.build_dataflow_cfg(model_file, _make_cfg(spec, output_dir, verify_npy))
-
-    analytic = _stage(lambda: _analytic(output_dir), returncode)
-    simulation = _stage(lambda: _simulation(output_dir), returncode)
-    hardware = _stage(lambda: _hardware(output_dir), returncode)
-    return BenchmarkResult(
-        analytic=analytic,
-        simulation=simulation,
-        hardware=hardware,
-        package=_stage(
-            lambda: _package(spec, output_dir, analytic, simulation, hardware), returncode
-        ),
-    )
-
-
-def evaluate(hypothesis: BuildHypothesis, result: BenchmarkResult) -> Stage[Outcome]:
-    """What ``result`` says about one hypothesis, and the numbers that said it.
-
-    ``Stage``, not a bare ``Outcome``: "the estimate would not read" is not a
-    refutation of what the estimate predicts, and the two must not report the
-    same way. Every path through here states the comparison in the evidence,
-    agreed or not -- a verdict nobody can check the arithmetic of is not worth
-    carrying into the report.
-    """
-
-    def cycle_claim(field: str, unit: str) -> Stage[Outcome]:
-        """The estimate against the simulation on one of the three cycle counts."""
-        estimated = getattr(require(result.analytic).cycles, field)
-        simulated = getattr(require(result.simulation).cycles, field)
-        evidence = Evidence(
-            ANALYTIC_CYCLES,
-            measured=estimated,
-            reference=simulated,
-            unit=unit,
-            tolerance=ANALYTIC_TOL,
-        )
-        return Produced(
-            Agreed(evidence) if within(estimated, simulated, ANALYTIC_TOL) else Refuted(evidence)
-        )
-
-    try:
-        match hypothesis:
-            case FpsTarget(budget):
-                reached = require(result.simulation).cycles.steady_state
-                evidence = Evidence(
-                    FPS_TARGET, measured=reached, reference=budget, unit="cycles/frame"
-                )
-                return Produced(Agreed(evidence) if reached <= budget else Refuted(evidence))
-
-            case AnalyticPredictsThroughput():
-                return cycle_claim("steady_state", "cycles/frame")
-
-            case AnalyticPredictsLatency():
-                return cycle_claim("latency", "cycles of latency")
-
-            case AnalyticPredictsUtilisation(resource):
-                estimated = used(require(result.analytic).utilisation, resource)
-                built = used(require(result.hardware).utilisation, resource)
-                if estimated is None or built is None:
-                    raise StageFailed(
-                        "%s: estimated %s, built %s" % (resource.value, estimated, built)
-                    )
-                hardware = require(result.hardware)
-                evidence = Evidence(
-                    UTILISATION,
-                    measured=estimated,
-                    reference=built,
-                    unit=resource.value,
-                    tolerance=UTILISATION_TOL,
-                    note="fmax %.1f MHz (WNS %.3f ns)"
-                    % (hardware.achieved_clock_mhz, hardware.wns_ns),
-                )
-                return Produced(
-                    Agreed(evidence)
-                    if within(estimated, built, UTILISATION_TOL)
-                    else Refuted(evidence)
-                )
-
-            case SimulationSemanticConservation():
-                cppsim = require(result.analytic).outputs
-                rtlsim = require(result.simulation).outputs
-                differ = differing_frames(cppsim, rtlsim, SEMANTIC_TOL)
-                if differ is None:
-                    note = "%d cppsim frames, %d rtlsim" % (len(cppsim), len(rtlsim))
-                elif differ:
-                    note = "cppsim and rtlsim differ on frames %s" % differ
-                else:
-                    note = "%d frames, cppsim against rtlsim" % len(rtlsim)
-                evidence = Evidence(
-                    FRAME_DRIFT,
-                    measured=max_relative_drift(cppsim, rtlsim),
-                    unit="relative drift",
-                    tolerance=SEMANTIC_TOL,
-                    note=note,
-                )
-                return Produced(Agreed(evidence) if differ == [] else Refuted(evidence))
-
-            case _:
-                assert_never(hypothesis)
-    except StageFailed as missing:
-        return Failed(str(missing))
+    return ingest(spec, output_dir, archives, returncode, force)

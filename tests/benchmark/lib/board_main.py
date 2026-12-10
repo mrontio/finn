@@ -7,9 +7,10 @@ Carried to the machine holding the card and run as ``python <name>.zip
 --pci-bus e2``. It extracts itself first: ``v80_rt`` is a C extension, and
 ``zipimport`` loads Python modules out of an archive but not shared objects.
 
-It is the whole of what the card reports. The verdicts are printed for whoever
-is at the terminal, written as JSON for the record, and summed up in the exit
-status; none of it travels back to the build that produced the package.
+The card measures; it does not judge. Every hypothesis is now a claim about one
+archive and is reached by :mod:`lib.judge` back at the repo, so what this prints
+is the cycle count it got and the file it wrote, and its exit status says only
+whether the measurement happened.
 """
 
 import argparse
@@ -60,51 +61,25 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     from lib.board import host_for, run_package
-    from lib.report import Agreed, Failed, render
 
-    report = run_package(
-        root,
-        host_for(root, args.pci_bus, args.queue_max),
-        args.batch_size if args.batch_size is not None else _frames(root),
-    )
+    batch = args.batch_size if args.batch_size is not None else _frames(root)
+    result = run_package(root, host_for(root, args.pci_bus, args.queue_max), batch)
 
-    # A withdrawn hypothesis is not a refuted one: a design that reaches
-    # off-chip takes itself out of the throughput claim, and exiting non-zero
-    # over that would report a failure the numbers never alleged.
-    refuted = False
-    verdicts = []
-    for verdict in report.verdicts:
-        stage = verdict.outcome
-        withdrawn = isinstance(stage, Failed)
-        evidence = stage.reason if withdrawn else render(stage.value.evidence)
-        held = not withdrawn and isinstance(stage.value, Agreed)
-        refuted = refuted or not (held or withdrawn)
-        name = type(verdict.hypothesis).__name__
-        label = "NO VERDICT" if withdrawn else "AGREED" if held else "REFUTED"
-        print("[%s] %s: %s" % (label, name, evidence))
-        verdicts.append(
-            {
-                "hypothesis": name,
-                "agreed": None if withdrawn else held,
-                "evidence": evidence,
-            }
-        )
-
+    print("%d cycles/frame over %d frames" % (result.cycles.steady_state, batch))
     with open(args.report, "w") as out:
         json.dump(
             {
                 "cycles": {
-                    "total": report.result.cycles.total,
-                    "latency": report.result.cycles.latency,
-                    "steady_state": report.result.cycles.steady_state,
-                },
-                "verdicts": verdicts,
+                    "total": result.cycles.total,
+                    "latency": result.cycles.latency,
+                    "steady_state": result.cycles.steady_state,
+                }
             },
             out,
             indent=2,
         )
-    print("\n%s written" % args.report)
-    return 1 if refuted else 0
+    print("%s written" % args.report)
+    return 0
 
 
 if __name__ == "__main__":

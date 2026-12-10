@@ -19,10 +19,11 @@ The FINN benchmark suite builds a set of reference models (the former `finn-exam
 
 - `Config` is closed. A model that will not meet its hypotheses gets a different `target_fps` or a `StepInjection` — never a new per-model build knob. `lib/config.py` owns the output products, verification steps and batch size for every model alike, so what the suite measures is FINN's own defaults and not a configuration tuned until it passed.
 - Deviations from the default pipeline are stated as a `StepInjection`, not as a hand-written `steps` list. FINN silently ignores an injection keyed on a name that never runs; `lib/steps.py` rejects those before the build starts, and it only sees what went through it.
-- One build per spec. Every hypothesis reads that same `BenchmarkResult`, because a build is hours of synthesis.
+- One build per spec. Every hypothesis reads that same `Archive`, because a build is hours of synthesis.
 - A model directory exports `SPEC` or `SPECS` and its own steps. Nothing registers it: `test_benchmark.discover()` imports every directory holding an `__init__.py`.
-- A step that writes something declares it. `GenerateStep` returns a `Manifest` and `lib/steps.py` checks the declared artifacts exist before the build moves on, so a missing report fails at the step that owed it rather than hours later in `lib/result.py`. Nothing downstream reconstructs a path by globbing a directory.
-- The build and the board are separate arrows. `benchmark` ends at a `BoardPackage`: a zip holding the deployment and the results it is to be judged against. `runPackage` runs on the machine holding the card, after synthesis, with privileges the build does not have, and its `BoardReport` never comes back. That is why the hypotheses split — `BuildHypothesis` is evaluated here over a `BenchmarkResult`, `BoardHypothesis` there over a `BoardResult`.
+- The declaration is per leg, not per step: `lib/result.py` holds the build's artifact table (`SOURCES`, `DEPLOYMENT`) and `ingest` fails by naming the artifact that is missing. Nothing downstream of ingest reconstructs a path; it resolves one out of a manifest. A `GenerateStep` declaring its own artifacts would cover the two steps this suite injects and none of FINN's twenty, which is not a declaration layer.
+- The card measures and the repo judges. `runPackage` runs on the machine holding the card, after synthesis, with privileges the build does not have, and returns a `BoardResult` and no verdict. Every hypothesis is a claim over one `Archive` and is reached by `evaluate` back here, which is what keeps one set of tolerances over a run even when the archive travelled with an older copy of them.
+- A hypothesis that has not got its evidence is withdrawn, not refuted, and the two ways of having none read differently: `missing` reports what no leg *declared* — a card that has not run — while a set that was declared and will not read is reported by the reader that could not read it, naming what went wrong.
 
 ## Type Specification
 
@@ -189,22 +190,21 @@ data SimulationResult = SimulationResult Cycles Outputs
 data HardwareResult   = HardwareResult Utilisation AchievedClock WorstNegativeSlack Bool
 data BoardResult      = BoardResult Cycles Outputs
 
-data BenchmarkResult = BenchmarkResult
-                       (Stage AnalyticResult)
-                       (Stage SimulationResult)
-                       (Stage HardwareResult)
-                       (Stage BoardPackage)
-
 -- Tests (Hypotheses)
-data BuildHypothesis -- Checked in software
-    = FpsTarget CycleBudget  -- a BenchmarkResult reads a build, not the spec
+-- One union, not two. The split was a split between two machines holding
+-- different evidence; the archive is what both legs write into, so a
+-- hypothesis says which result sets it is a claim over (`requires`) rather
+-- than which machine it belongs to.
+data Hypothesis
+    = FpsTarget                     -- the budget is cycleBudget of the Facts
     | AnalyticPredictsThroughput
     | AnalyticPredictsLatency
     | AnalyticPredictsUtilisation Resource
     | SimulationSemanticConservation
-data BoardHypothesis -- Checked in hardware (on the board)
-    = SimulationPredictsBoard
+    | SimulationPredictsBoard
     | BoardSemanticConservation
+hypotheses :: [Hypothesis]          -- all nine, so a report can be silent about none
+name       :: Hypothesis -> String  -- what report.json keys on
 -- The numbers compared, for the report. A record and not a sentence: the
 -- report is parsed as well as read, and `reference` is the yardstick `within`
 -- divides by, so which side is which is a field and not a convention.
@@ -219,27 +219,36 @@ render           :: Evidence -> String
 maxRelativeDrift :: Outputs -> Outputs -> Maybe Double
 data Outcome = Agreed Evidence | Refuted Evidence
 data Verdict h = Verdict h (Stage Outcome)
-data BoardReport = BoardReport BoardResult [Verdict BoardHypothesis]
 
 -- Arrows
-benchmark    :: BenchmarkSpec -> IO BenchmarkResult
-evaluate     :: BuildHypothesis -> BenchmarkResult -> Stage Outcome
+--- The build leg: one FINN build, read into the archive the other two legs
+--- write into. A path and not a record, because the evidence has to outlive
+--- the process that asked for it.
+benchmark    :: BenchmarkSpec -> FilePath -> IO Archive
+ingest       :: BenchmarkSpec -> BuildDir -> FilePath -> ReturnCode -> IO Archive
+sources      :: Map Artifact RelPath              -- where FINN leaves each thing
+deployment   :: Board -> Map Artifact RelPath     -- what each shell build owes
 
---- The zip: what the build sends, and what the card does with it. Nothing
---- carries a BoardResult back; the report is the board's own output.
+--- Judging: one evaluator over one archive, so there is one set of tolerances
+--- and no hypothesis is unreachable for want of the machine that holds its
+--- evidence. `judge` is that over all nine, written down.
+evaluate     :: Hypothesis -> Archive -> Stage Outcome
+verdicts     :: Archive -> [Verdict Hypothesis]
+judge        :: Archive -> IO FilePath            -- writes and declares report.json
+
+--- The zip: what the build sends, and what the card does with it. The card
+--- measures and does not judge.
 packageBoard :: Deployment -> AnalyticResult -> SimulationResult -> HardwareResult
              -> IO BoardPackage
-runPackage   :: BoardPackage -> HostConfig -> BatchSize -> IO BoardReport
-compareBoard :: AnalyticResult -> SimulationResult -> HardwareResult -> BoardResult
-             -> [Verdict BoardHypothesis]
+runPackage   :: BoardPackage -> HostConfig -> BatchSize -> IO BoardResult
 ```
 
 ### Where the Python deviates, and why
 
-- The `Manifest`/`Artifact`/`GenerateStep` layer above is the intended shape and
-  is not built yet. `lib/result.py` reads the build directory directly, and
-  `_deployment` checks the pieces a backend owed by name rather than reading a
-  declared manifest.
+- `GenerateStep` does not return a `Manifest`. FINN's driver does `model =
+  step(model, cfg)` and discards anything else, and the five report JSONs come
+  from FINN's own steps rather than the two this suite injects. The declaration
+  happens once, at `ingest`, against `SOURCES` and `DEPLOYMENT`.
 - `Deployment` is one directory plus the name, board and clock period, not the
   five paths. The layout inside it is fixed and `_deployment` checks it, so
   there is nothing a caller can get wrong by passing the pieces apart.
@@ -253,9 +262,9 @@ compareBoard :: AnalyticResult -> SimulationResult -> HardwareResult -> BoardRes
   `Phase.GENERATE_OUTPUTS` (`boards/vck190/build.py`, `boards/kv260/build.py`,
   `bert/custom_steps.py`),
   because the shell is built inside FINN's own pipeline and not after it.
-- `DeploymentContents` is a per-board tuple of required paths
-  (`lib/result.py: DEPLOYMENT_CONTENTS`) checked against the one directory,
-  not a sum type that is constructed. `host_for` reads the board out of
+- `DeploymentContents` is a per-board map from artifact to path
+  (`lib/result.py: DEPLOYMENT`) checked against the one directory, not a sum
+  type that is constructed. `host_for` reads the board out of
   `package.json` and picks the `HostConfig` constructor, so the operator does
   not have to.
 - `StepInjection` is not quite all of what runs. The harness appends two steps

@@ -18,7 +18,8 @@ float that was written.
 import json
 import numpy as np
 import os
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, astuple, dataclass
 from enum import Enum
 from typing import Generic, Sequence, TypeVar
 
@@ -187,23 +188,22 @@ def require(stage: Stage[T]) -> T:
 
 # --- hypotheses ------------------------------------------------------------
 #
-# Two sets, because the two machines hold different evidence. The build host has
-# no BoardResult and the card has no build directory, so a single enumeration
-# would mean half its members answering "no evidence here" on either side.
+# One enumeration, because there is now one body of evidence. The split into a
+# build set and a board set was a split between two machines that held
+# different things; the archive is what both legs write into, so a hypothesis
+# says which result sets it needs (:data:`lib.archive.REQUIRES`) rather than
+# which machine it belongs to.
 
 
 @dataclass(frozen=True)
 class FpsTarget:
-    """The claim carries its own budget, in cycles per frame.
+    """The simulated cycles per frame are inside the budget the spec asked for.
 
-    ``evaluate`` is handed a result and a hypothesis and nothing else, and a
-    :class:`~benchmark.BenchmarkResult` holds no target -- it is a reading of a
-    build, not of the spec that asked for it. So the number the design is held
-    to travels with the claim, the way the resource does in
-    :class:`AnalyticPredictsUtilisation`.
+    No payload: the budget is ``cycleBudget`` of the archive's own
+    :class:`~lib.archive.Facts`, which is where the target the build was
+    configured with ends up. Carrying it on the claim instead would let a
+    verdict be reached against a budget no build was ever held to.
     """
-
-    cycle_budget: int
 
 
 @dataclass(frozen=True)
@@ -232,12 +232,6 @@ class SimulationSemanticConservation:
     pass
 
 
-BuildHypothesis = (
-    FpsTarget | AnalyticPredictsThroughput | AnalyticPredictsLatency
-    | AnalyticPredictsUtilisation | SimulationSemanticConservation
-)
-
-
 @dataclass(frozen=True)
 class SimulationPredictsBoard:
     pass
@@ -248,7 +242,37 @@ class BoardSemanticConservation:
     pass
 
 
-BoardHypothesis = SimulationPredictsBoard | BoardSemanticConservation
+Hypothesis = (
+    FpsTarget | AnalyticPredictsThroughput | AnalyticPredictsLatency
+    | AnalyticPredictsUtilisation | SimulationSemanticConservation
+    | SimulationPredictsBoard | BoardSemanticConservation
+)
+
+#: Every hypothesis the suite makes, in the order they are stated in the
+#: specification, with the three resource claims spelled out. The report is a
+#: record of all of them -- one that listed only the ones an archive could
+#: decide would not say what it was silent about.
+HYPOTHESES: tuple[Hypothesis, ...] = (
+    FpsTarget(),
+    AnalyticPredictsThroughput(),
+    AnalyticPredictsLatency(),
+    *(AnalyticPredictsUtilisation(resource) for resource in Resource),
+    SimulationSemanticConservation(),
+    SimulationPredictsBoard(),
+    BoardSemanticConservation(),
+)
+
+
+def name(hypothesis: Hypothesis) -> str:
+    """What a hypothesis is called in the report, parameters and all.
+
+    Derived from the class rather than tabled beside it: a name that has to be
+    maintained in a second place is a name that can disagree with the claim it
+    is for.
+    """
+    spelled = re.sub(r"(?<!^)(?=[A-Z])", "_", type(hypothesis).__name__).lower()
+    params = [str(getattr(field, "value", field)) for field in astuple(hypothesis)]
+    return ":".join([spelled] + params)
 
 # --- what was compared ------------------------------------------------------
 #
@@ -424,11 +448,11 @@ def max_relative_drift(left: Outputs, right: Outputs) -> float | None:
 RESULTS_DIR = "results"
 
 
-def _dump_outputs(path: str, outputs: Outputs) -> None:
+def dump_outputs(path: str, outputs: Outputs) -> None:
     np.savez(path, *outputs)
 
 
-def _load_outputs(path: str) -> Outputs:
+def load_outputs(path: str) -> Outputs:
     """The frames back in the order they were written.
 
     ``np.savez`` keys positional arrays ``arr_0``, ``arr_1`` ... and ``.files``
@@ -455,7 +479,7 @@ def dump_results(
         scalars = {k: v for k, v in asdict(result).items() if k != "outputs"}
         with open(os.path.join(directory, "%s.json" % name), "w") as out:
             json.dump(scalars, out, indent=2)
-        _dump_outputs(os.path.join(directory, "%s.npz" % name), result.outputs)
+        dump_outputs(os.path.join(directory, "%s.npz" % name), result.outputs)
     with open(os.path.join(directory, "hardware.json"), "w") as out:
         json.dump(asdict(hardware), out, indent=2)
 
@@ -476,11 +500,11 @@ def load_results(
         AnalyticResult(
             cycles=Cycles(**analytic["cycles"]),
             utilisation=Utilisation(**analytic["utilisation"]),
-            outputs=_load_outputs(os.path.join(directory, "analytic.npz")),
+            outputs=load_outputs(os.path.join(directory, "analytic.npz")),
         ),
         SimulationResult(
             cycles=Cycles(**simulation["cycles"]),
-            outputs=_load_outputs(os.path.join(directory, "simulation.npz")),
+            outputs=load_outputs(os.path.join(directory, "simulation.npz")),
         ),
         HardwareResult(
             utilisation=Utilisation(**hardware["utilisation"]),

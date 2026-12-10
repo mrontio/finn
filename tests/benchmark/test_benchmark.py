@@ -16,6 +16,7 @@ import importlib
 import json
 import numpy as np
 import os
+import shutil
 import zipfile
 from boards.v80.execute import _xfer_config
 from lib.archive import (
@@ -44,18 +45,13 @@ from lib.archive import (
     write_manifest,
 )
 from lib.archive import analytic as analytic_of
+from lib.archive import facts as facts_of
 from lib.archive import hardware as hardware_of
 from lib.archive import report as report_of
 from lib.archive import simulation as simulation_of
-from lib.board import (
-    BACKENDS,
-    Deployment,
-    V80Host,
-    backend_for,
-    compare_board,
-    package_board,
-)
-from lib.config import Config, Device, N_INPUTS
+from lib.board import BACKENDS, Deployment, V80Host, backend_for, package_board
+from lib.judge import evaluate, judge
+from lib.config import CPPSIM, RTLSIM, Config, Device, N_INPUTS
 from lib.report import (
     ESTIMATED,
     SEMANTIC_TOL,
@@ -65,10 +61,9 @@ from lib.report import (
     AnalyticPredictsThroughput,
     AnalyticPredictsUtilisation,
     AnalyticResult,
-    BoardHypothesis,
     BoardResult,
+    HYPOTHESES,
     BoardSemanticConservation,
-    BuildHypothesis,
     Cycles,
     Failed,
     FpsTarget,
@@ -80,6 +75,7 @@ from lib.report import (
     SimulationPredictsBoard,
     SimulationResult,
     SimulationSemanticConservation,
+    Hypothesis,
     Stage,
     StageFailed,
     Utilisation,
@@ -88,11 +84,20 @@ from lib.report import (
     dump_results,
     load_results,
     max_relative_drift,
+    name,
     ram_kib,
     render,
     within,
 )
-from lib.result import DEPLOYMENT_CONTENTS, _accelerator, _deployment
+from lib.result import (
+    DEPLOYMENT,
+    DEPLOYMENT_CONTENTS,
+    SOURCES,
+    _accelerator,
+    _deployment,
+    _verification,
+    ingest,
+)
 from lib.steps import (
     EXTERNAL_MEMORY_REPORT,
     MEMORY_ANCHOR,
@@ -109,7 +114,7 @@ from lib.steps import (
     _record_external_memory,
     _resolve_steps,
 )
-from lib.util import target_cycles, uniform_frames
+from lib.util import uniform_frames
 from onnx import TensorProto, helper
 from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
@@ -117,7 +122,7 @@ from qonnx.util.basic import qonnx_make_model
 from types import SimpleNamespace
 from typing import Any, TypeVar, assert_never, get_args
 
-from benchmark import BenchmarkResult, BenchmarkSpec, _package, benchmark, evaluate
+from benchmark import BenchmarkSpec, benchmark
 
 T = TypeVar("T")
 
@@ -386,14 +391,57 @@ def _hardware_result(external_memory: bool = False, **utilisation) -> HardwareRe
     )
 
 
-def _result(**stages) -> BenchmarkResult:
-    produced = dict(
-        analytic=Produced(_analytic_result()),
-        simulation=Produced(_simulation_result()),
-        hardware=Produced(_hardware_result()),
-        package=Failed("not packaged"),
+def _board_result(steady: int, outputs=None) -> BoardResult:
+    return BoardResult(
+        cycles=_cycles(steady, None), outputs=_frames() if outputs is None else outputs
     )
-    return BenchmarkResult(**(produced | stages))
+
+
+def _facts(**overrides) -> Facts:
+    return Facts(
+        **(
+            dict(
+                name="model",
+                board="VCK190",
+                clock_period_ns=5.0,
+                target_fps=100,
+                batch=2,
+                external_memory=False,
+                build_id="0123456789ab",
+            )
+            | overrides
+        )
+    )
+
+
+def _archive(tmp_path, *, facts=None, board=None, **results) -> Archive:
+    """An archive holding the three build sets, and the card's if asked for.
+
+    The sets are the same hand-made ones the verdicts are decided from above, so
+    a test can say what it is about by naming only the set it changes. A set
+    given as ``Failed`` is *declared* failed rather than left out, which is how
+    a real leg records a result that would not read.
+    """
+    root = str(tmp_path)
+    produced = dict(
+        analytic=_analytic_result(), simulation=_simulation_result(), hardware=_hardware_result()
+    ) | results
+    dump = dict(analytic=dump_analytic, simulation=dump_simulation, hardware=dump_hardware)
+    build: dict = {
+        Artifact(Kind.FACTS): Produced(
+            os.path.basename(write_facts(root, _facts() if facts is None else facts))
+        )
+    }
+    for which, result in produced.items():
+        if isinstance(result, Failed):
+            build |= {artifact: result for artifact in CONTENTS[ResultSet[which.upper()]]}
+        else:
+            build |= dump[which](root, result)
+    write_manifest(root, "build", build)
+    if board is not None:
+        measured = BoardResult(Cycles(200, 100, 100), _frames()) if board is True else board
+        write_manifest(root, "board", dump_board(root, measured, {"batch": 2}))
+    return open_archive(root)
 
 
 def test_results_cross_to_the_board_unchanged(tmp_path):
@@ -427,16 +475,43 @@ def test_results_cross_to_the_board_unchanged(tmp_path):
     assert np.array_equal(read_simulation.outputs[10], frames[10])
 
 
-def test_a_hypothesis_over_a_missing_result_has_no_verdict():
+def test_a_hypothesis_over_a_missing_result_has_no_verdict(tmp_path):
     """A result that would not read is not a refutation of anything."""
-    verdict = evaluate(AnalyticPredictsThroughput(), _result(analytic=Failed("no report")))
+    archive = _archive(tmp_path, analytic=Failed("no report"), board=True)
+    verdict = evaluate(AnalyticPredictsThroughput(), archive)
     assert isinstance(verdict, Failed) and "no report" in verdict.reason
 
 
-def test_an_unestimated_resource_has_no_verdict():
+def test_a_hypothesis_over_a_result_set_nobody_wrote_has_no_verdict(tmp_path):
+    """And neither is a card that has not run yet.
+
+    The two read differently on purpose: "the estimate would not parse" names a
+    build that went wrong, and "there is no board result" names a leg that has
+    not happened. Refuting either would allege something the numbers do not.
+    """
+    verdict = evaluate(SimulationPredictsBoard(), _archive(tmp_path))
+    assert isinstance(verdict, Failed) and "board result" in verdict.reason
+
+
+def test_an_unestimated_resource_has_no_verdict(tmp_path):
     """There is no analytic FF model, so no claim about FF can be refuted."""
-    verdict = evaluate(AnalyticPredictsUtilisation(Resource.FF), _result())
+    verdict = evaluate(AnalyticPredictsUtilisation(Resource.FF), _archive(tmp_path))
     assert isinstance(verdict, Failed)
+
+
+def test_a_design_that_reaches_off_chip_withdraws_the_throughput_claim(tmp_path):
+    """rtlsim drives external memory from a model with no contention, no refresh
+    and no other master on the bus, so for a design that goes off-chip the
+    simulated cycle count is not a prediction of the card's.
+
+    Conservation is not withdrawn with it: where the weights were read from has
+    no bearing on what was computed.
+    """
+    archive = _archive(tmp_path, facts=_facts(external_memory=True), board=True)
+    withdrawn = evaluate(SimulationPredictsBoard(), archive)
+    assert isinstance(withdrawn, Failed) and "off-chip" in withdrawn.reason
+    assert "cycles/frame" in withdrawn.reason  # it still says what it measured
+    assert isinstance(expect(evaluate(BoardSemanticConservation(), archive)), Agreed)
 
 
 def test_the_two_kinds_of_block_are_counted_in_the_same_unit():
@@ -449,101 +524,135 @@ def test_the_two_kinds_of_block_are_counted_in_the_same_unit():
     assert ram_kib(Utilisation(None, None, None, None, None)) is None
 
 
+def _budget(cycles: float) -> Facts:
+    """Facts whose clock and target come to exactly ``cycles`` per frame.
+
+    :class:`FpsTarget` carries no budget of its own any more -- it is derived
+    from the facts the build was configured with -- so a test that wants a
+    particular ceiling states the device that asks for it.
+    """
+    return _facts(target_fps=1_000_000, clock_period_ns=1000.0 / cycles)
+
+
 @pytest.mark.parametrize(
-    "hypothesis,result,agreed",
+    "hypothesis,archive,agreed",
     [
-        (FpsTarget(120), _result(), True),
-        (FpsTarget(100), _result(), True),  # the budget is a ceiling, not a bound to clear
-        (FpsTarget(80), _result(), False),
-        (AnalyticPredictsThroughput(), _result(), True),
+        (FpsTarget(), dict(facts=_budget(125), board=True), True),
+        # the budget is a ceiling, not a bound to clear
+        (FpsTarget(), dict(facts=_budget(100), board=True), True),
+        (FpsTarget(), dict(facts=_budget(80), board=True), False),
+        (AnalyticPredictsThroughput(), dict(board=True), True),
         (
             AnalyticPredictsThroughput(),
-            _result(analytic=Produced(_analytic_result(steady=200))),
+            dict(analytic=_analytic_result(steady=200), board=True),
             False,
         ),
         # the two cycle claims are decided apart: same steady state, different fill
+        (AnalyticPredictsLatency(), dict(analytic=_analytic_result(latency=105), board=True), True),
         (
             AnalyticPredictsLatency(),
-            _result(analytic=Produced(_analytic_result(latency=105))),
-            True,
-        ),
-        (
-            AnalyticPredictsLatency(),
-            _result(analytic=Produced(_analytic_result(latency=200))),
+            dict(analytic=_analytic_result(latency=200), board=True),
             False,
         ),
         (
             AnalyticPredictsThroughput(),
-            _result(analytic=Produced(_analytic_result(latency=200))),
+            dict(analytic=_analytic_result(latency=200), board=True),
             True,
         ),
-        (AnalyticPredictsUtilisation(Resource.DSP), _result(), True),
+        (AnalyticPredictsUtilisation(Resource.DSP), {}, True),
         # 1000 estimated against 1050 built is within 10%; 2000 is not
-        (AnalyticPredictsUtilisation(Resource.LUT), _result(), True),
-        (
-            AnalyticPredictsUtilisation(Resource.LUT),
-            _result(analytic=Produced(_analytic_result(lut=2000))),
-            False,
-        ),
+        (AnalyticPredictsUtilisation(Resource.LUT), {}, True),
+        (AnalyticPredictsUtilisation(Resource.LUT), dict(analytic=_analytic_result(lut=2000)), False),
         # 10 BRAM-18K is 22.5 KiB against the 11 built, 24.75 KiB: within 10%
-        (AnalyticPredictsUtilisation(Resource.RAM), _result(), True),
+        (AnalyticPredictsUtilisation(Resource.RAM), {}, True),
         # one URAM is 36 KiB, which 22.5 KiB of BRAM does not come near
         (
             AnalyticPredictsUtilisation(Resource.RAM),
-            _result(hardware=Produced(_hardware_result(bram=0, uram=1))),
+            dict(hardware=_hardware_result(bram=0, uram=1)),
             False,
         ),
         # BRAM spent one side and URAM the other is the same memory either way
         (
             AnalyticPredictsUtilisation(Resource.RAM),
-            _result(
-                analytic=Produced(_analytic_result(bram=0, uram=1)),
-                hardware=Produced(_hardware_result(bram=16, uram=0)),
+            dict(
+                analytic=_analytic_result(bram=0, uram=1),
+                hardware=_hardware_result(bram=16, uram=0),
             ),
             True,
         ),
-        (SimulationSemanticConservation(), _result(), True),
+        (SimulationSemanticConservation(), {}, True),
         (
             SimulationSemanticConservation(),
-            _result(simulation=Produced(_simulation_result(outputs=_frames(count=1)))),
+            dict(simulation=_simulation_result(outputs=_frames(count=1))),
             False,
         ),
         (
             SimulationSemanticConservation(),
-            _result(simulation=Produced(_simulation_result(outputs=_frames(dtype=np.int16)))),
+            dict(simulation=_simulation_result(outputs=_frames(dtype=np.int16))),
             True,  # equal values in a wider type are the same frame
         ),
         (
             SimulationSemanticConservation(),
-            _result(analytic=Produced(_scaled_analytic(1.0 + SEMANTIC_TOL / 2))),
+            dict(analytic=_scaled_analytic(1.0 + SEMANTIC_TOL / 2)),
             True,
         ),
         (
             SimulationSemanticConservation(),
-            _result(analytic=Produced(_scaled_analytic(1.0 + 2 * SEMANTIC_TOL))),
+            dict(analytic=_scaled_analytic(1.0 + 2 * SEMANTIC_TOL)),
+            False,
+        ),
+        # the card's two, decided from the same archive as the rest
+        (SimulationPredictsBoard(), dict(board=_board_result(102)), True),
+        (SimulationPredictsBoard(), dict(board=_board_result(200)), False),
+        (BoardSemanticConservation(), dict(board=_board_result(102)), True),
+        (
+            BoardSemanticConservation(),
+            # rtlsim is reproduced exactly or not at all: half a bit is a refutation
+            dict(board=_board_result(102, outputs=_frames(count=2, dtype=np.int16))),
+            True,
+        ),
+        (
+            BoardSemanticConservation(),
+            dict(board=_board_result(102, outputs=_frames(count=1))),
             False,
         ),
     ],
 )
-def test_a_hypothesis_states_the_numbers_that_decided_it(hypothesis, result, agreed):
-    outcome = expect(evaluate(hypothesis, result))
+def test_a_hypothesis_states_the_numbers_that_decided_it(tmp_path, hypothesis, archive, agreed):
+    outcome = expect(evaluate(hypothesis, _archive(tmp_path, **archive)))
     assert isinstance(outcome, Agreed if agreed else Refuted)
     assert render(outcome.evidence)
 
 
 @pytest.mark.parametrize(
-    "hypothesis,measured,reference,unit,tolerance",
+    "hypothesis,archive,measured,reference,unit,tolerance",
     [
-        (FpsTarget(120), 100, 120, "cycles/frame", None),
-        (AnalyticPredictsThroughput(), 100, 100, "cycles/frame", 0.10),
-        (AnalyticPredictsLatency(), 100, 100, "cycles of latency", 0.10),
-        (AnalyticPredictsUtilisation(Resource.LUT), 1000, 1050, "lut", 0.10),
-        (AnalyticPredictsUtilisation(Resource.RAM), 22.5, 24.75, "ram", 0.10),
-        (SimulationSemanticConservation(), 0.0, None, "relative drift", 0.10),
+        (FpsTarget(), dict(facts=_budget(125), board=True), 100, 125, "cycles/frame", None),
+        (AnalyticPredictsThroughput(), dict(board=True), 100, 100, "cycles/frame", 0.10),
+        (AnalyticPredictsLatency(), dict(board=True), 100, 100, "cycles of latency", 0.10),
+        (AnalyticPredictsUtilisation(Resource.LUT), {}, 1000, 1050, "lut", 0.10),
+        (AnalyticPredictsUtilisation(Resource.RAM), {}, 22.5, 24.75, "ram", 0.10),
+        (SimulationSemanticConservation(), {}, 0.0, None, "relative drift", 0.10),
+        (
+            SimulationPredictsBoard(),
+            dict(board=_board_result(102)),
+            102,
+            100,
+            "cycles/frame",
+            0.05,
+        ),
+        (
+            BoardSemanticConservation(),
+            dict(board=_board_result(102)),
+            0.0,
+            None,
+            "relative drift",
+            0.0,
+        ),
     ],
 )
 def test_the_evidence_names_the_two_numbers_it_compared(
-    hypothesis, measured, reference, unit, tolerance
+    tmp_path, hypothesis, archive, measured, reference, unit, tolerance
 ):
     """The evidence is a record, so a reader of the report parses it.
 
@@ -551,12 +660,12 @@ def test_the_evidence_names_the_two_numbers_it_compared(
     divides by -- and ``measured`` the quantity under test. Pinning the pair per
     hypothesis is what stops the two silently swapping.
     """
-    evidence = expect(evaluate(hypothesis, _result())).evidence
+    evidence = expect(evaluate(hypothesis, _archive(tmp_path, **archive))).evidence
     assert (evidence.measured, evidence.reference) == (measured, reference)
     assert (evidence.unit, evidence.tolerance) == (unit, tolerance)
 
 
-def test_a_tolerance_is_measured_against_the_reference():
+def test_a_tolerance_is_measured_against_the_reference(tmp_path):
     """324 KiB estimated against 360 KiB built sits exactly on the 10% line.
 
     One way round that is agreement and the other is a refutation, so this is
@@ -566,9 +675,10 @@ def test_a_tolerance_is_measured_against_the_reference():
     outcome = expect(
         evaluate(
             AnalyticPredictsUtilisation(Resource.RAM),
-            _result(
-                analytic=Produced(_analytic_result(bram=144, uram=0)),
-                hardware=Produced(_hardware_result(bram=0, uram=10)),
+            _archive(
+                tmp_path,
+                analytic=_analytic_result(bram=144, uram=0),
+                hardware=_hardware_result(bram=0, uram=10),
             ),
         )
     )
@@ -579,43 +689,74 @@ def test_a_tolerance_is_measured_against_the_reference():
 
 
 @pytest.mark.parametrize(
-    "hypothesis,sentence",
+    "hypothesis,archive,sentence",
     [
-        (FpsTarget(120), "100 cycles/frame simulated, 120 allowed"),
-        (AnalyticPredictsThroughput(), "estimated 100 cycles/frame, simulated 100 (+0.0%)"),
+        (FpsTarget(), dict(facts=_budget(125), board=True), "100 cycles/frame simulated, 125 allowed"),
+        (
+            AnalyticPredictsThroughput(),
+            dict(board=True),
+            "estimated 100 cycles/frame, simulated 100 (+0.0%)",
+        ),
         (
             AnalyticPredictsLatency(),
+            dict(board=True),
             "estimated 100 cycles of latency, simulated 100 (+0.0%)",
         ),
-        (AnalyticPredictsUtilisation(Resource.LUT), "lut: estimated 1000, built 1050 (-4.8%)"),
-        (AnalyticPredictsUtilisation(Resource.RAM), "ram: estimated 22.5, built 24.75 (-9.1%)"),
+        (AnalyticPredictsUtilisation(Resource.LUT), {}, "lut: estimated 1000, built 1050 (-4.8%)"),
+        (AnalyticPredictsUtilisation(Resource.RAM), {}, "ram: estimated 22.5, built 24.75 (-9.1%)"),
         (
             SimulationSemanticConservation(),
+            {},
             "2 frames, cppsim against rtlsim: worst relative drift 0, allowed 0.1",
+        ),
+        (
+            SimulationPredictsBoard(),
+            dict(board=_board_result(102)),
+            "simulated 100 cycles/frame, measured 102 (+2.0%); "
+            "estimated 100, fmax 250.0 MHz (WNS 1.000 ns)",
+        ),
+        (
+            BoardSemanticConservation(),
+            dict(board=_board_result(102)),
+            "2 frames, the board against rtlsim: worst relative drift 0, allowed 0",
         ),
     ],
 )
-def test_render_says_the_evidence_in_one_line(hypothesis, sentence):
+def test_render_says_the_evidence_in_one_line(tmp_path, hypothesis, archive, sentence):
     """What a reader at a terminal sees, derived from the record rather than
     stored beside it, so the prose cannot drift from the numbers under it."""
-    assert render(expect(evaluate(hypothesis, _result())).evidence) == sentence
+    assert render(expect(evaluate(hypothesis, _archive(tmp_path, **archive))).evidence) == sentence
 
 
-def test_the_board_evidence_reads_as_it_always_did():
-    verdicts = compare_board(
-        _analytic_result(),
-        _simulation_result(),
-        _hardware_result(),
-        BoardResult(Cycles(200, 100, 102), _frames()),
-    )
-    said = {type(v.hypothesis).__name__: render(expect(v.outcome).evidence) for v in verdicts}
-    assert said["SimulationPredictsBoard"] == (
-        "simulated 100 cycles/frame, measured 102 (+2.0%); "
-        "estimated 100, fmax 250.0 MHz (WNS 1.000 ns)"
-    )
-    assert said["BoardSemanticConservation"] == (
-        "2 frames, rtlsim for rtlsim: worst relative drift 0, allowed 0"
-    )
+def test_a_hypothesis_is_named_the_same_in_the_report_as_in_the_specification():
+    """The name is what a consumer of ``report.json`` keys on, so it is derived
+    from the claim rather than written down a second place that can disagree."""
+    assert name(FpsTarget()) == "fps_target"
+    assert name(AnalyticPredictsUtilisation(Resource.RAM)) == "analytic_predicts_utilisation:ram"
+    assert len({name(hypothesis) for hypothesis in HYPOTHESES}) == len(HYPOTHESES)
+
+
+def test_the_report_says_what_it_could_not_decide(tmp_path):
+    """Nine entries whatever the archive holds.
+
+    A report that listed only what it could decide would be silent about what
+    it could not, and "the card has not run" is the thing a record of a
+    half-finished benchmark most has to say.
+    """
+    archive = _archive(tmp_path)
+    path = judge(archive)
+    with open(path) as source:
+        written = json.load(source)
+
+    assert os.path.basename(path) == os.path.basename(expect(report_of(open_archive(archive.root))))
+    assert written["present"] == ["analytic", "simulation", "hardware"]
+    assert written["facts"]["name"] == "model"
+    said = {entry["hypothesis"]: entry for entry in written["verdicts"]}
+    assert len(said) == len(HYPOTHESES)
+    assert said["analytic_predicts_utilisation:lut"]["state"] == "agreed"
+    assert said["analytic_predicts_utilisation:lut"]["evidence"]["measured"] == 1000
+    assert said["simulation_predicts_board"]["state"] == "failed"
+    assert "board" in said["simulation_predicts_board"]["said"]
 
 
 def test_the_worst_drift_is_what_the_tolerance_thresholds():
@@ -639,47 +780,6 @@ def test_the_worst_drift_is_what_the_tolerance_thresholds():
 # A directory three machines write into and none of them edits another's work.
 # Everything here is over a fabricated one: what the legs put in it is their
 # business, and this is the algebra that holds whatever they put.
-
-
-def _facts(**overrides) -> Facts:
-    return Facts(
-        **(
-            dict(
-                name="model",
-                board="VCK190",
-                clock_period_ns=5.0,
-                target_fps=100,
-                batch=2,
-                external_memory=False,
-                build_id="0123456789ab",
-            )
-            | overrides
-        )
-    )
-
-
-def _archive(tmp_path, *, board: bool = False, **results) -> Archive:
-    """An archive holding the three build sets, and the card's if asked for.
-
-    The sets are the same hand-made ones the verdicts are decided from above, so
-    a test can say what it is about by naming only the set it changes.
-    """
-    root = str(tmp_path)
-    produced = dict(
-        analytic=_analytic_result(), simulation=_simulation_result(), hardware=_hardware_result()
-    ) | results
-    build: dict = {Artifact(Kind.FACTS): Produced(os.path.basename(write_facts(root, _facts())))}
-    build |= dump_analytic(root, produced["analytic"])
-    build |= dump_simulation(root, produced["simulation"])
-    build |= dump_hardware(root, produced["hardware"])
-    write_manifest(root, "build", build)
-    if board:
-        write_manifest(
-            root,
-            "board",
-            dump_board(root, BoardResult(Cycles(200, 100, 100), _frames()), {"batch": 2}),
-        )
-    return open_archive(root)
 
 
 @pytest.mark.parametrize(
@@ -751,7 +851,7 @@ def test_every_hypothesis_declares_what_it_needs():
     A hypothesis absent from ``REQUIRES`` would raise rather than report, and
     one that declares nothing would be judged against an empty archive.
     """
-    stated = set(get_args(BuildHypothesis)) | set(get_args(BoardHypothesis))
+    stated = set(get_args(Hypothesis))
     assert stated == set(REQUIRES)
     assert all(REQUIRES.values())
     assert set(CONTENTS) == set(ResultSet)
@@ -764,7 +864,7 @@ def test_a_hypothesis_names_the_result_sets_its_archive_has_not_got(tmp_path):
     assert present(archive) == set(ResultSet) - {ResultSet.BOARD}
     assert missing(AnalyticPredictsUtilisation(Resource.LUT), archive) == []
     assert missing(SimulationPredictsBoard(), archive) == [ResultSet.BOARD]
-    assert missing(FpsTarget(100), archive) == [ResultSet.BOARD]
+    assert missing(FpsTarget(), archive) == [ResultSet.BOARD]
 
 
 def test_the_result_sets_survive_the_archive_unchanged(tmp_path):
@@ -948,79 +1048,214 @@ def _spec(board: str) -> BenchmarkSpec:
     )
 
 
-def test_a_missing_result_leaves_no_package(tmp_path):
-    """A package that travels without the numbers can only report, not judge."""
-    _deployment_tree(tmp_path)
-    with pytest.raises(StageFailed):
-        _package(
-            _spec("V80"),
-            str(tmp_path),
-            Failed("no estimate report"),
-            Produced(_simulation_result()),
-            Produced(_hardware_result()),
-        )
+# --- ingest ----------------------------------------------------------------
+#
+# The one boundary where a FINN path is spelled. Everything downstream resolves
+# out of a manifest, so these are the tests that stand in for the build: what
+# ingest declares is the whole of what the other two legs can ever see.
 
 
-def test_a_board_finn_already_handles_is_not_packaged(tmp_path):
-    """Nothing to send: FINN's own shell flow is the whole story for these."""
-    with pytest.raises(ValueError):
-        _package(
-            _spec("Pynq-Z1"),
-            str(tmp_path),
-            Produced(_analytic_result()),
-            Produced(_simulation_result()),
-            Produced(_hardware_result()),
-        )
+def _build_tree(root, board: str = "VCK190", omit: tuple[str, ...] = ()) -> str:
+    """What a finished FINN build leaves behind, in miniature.
 
-
-@pytest.mark.parametrize(
-    "board,agreed",
-    [
-        (BoardResult(Cycles(200, 100, 102), _frames()), True),
-        (BoardResult(Cycles(400, 100, 150), _frames()), False),
-    ],
-)
-def test_the_board_is_judged_on_cycles_not_milliseconds(board, agreed):
-    """Both sides are cycle counts, so the signed-off fmax does not enter it."""
-    verdicts = compare_board(
-        _analytic_result(), _simulation_result(), _hardware_result(), board
-    )
-    throughput = next(
-        v for v in verdicts if isinstance(v.hypothesis, SimulationPredictsBoard)
-    )
-    assert isinstance(expect(throughput.outcome), Agreed if agreed else Refuted)
-
-
-def test_a_design_that_reaches_off_chip_is_not_held_to_rtlsim():
-    """No verdict rather than a refutation, and only on the throughput claim.
-
-    rtlsim drives external memory from a model with no contention, so the
-    cycles it counted were never a prediction of the card's. What the card
-    computed is still a prediction, whatever the weights were read from.
+    ``omit`` drops a report by its :data:`SOURCES` path, which is how a build
+    that came back short is written down -- Vivado having failed leaves the
+    estimate and the simulation exactly where they were.
     """
-    verdicts = compare_board(
-        _analytic_result(),
-        _simulation_result(),
-        _hardware_result(external_memory=True),
-        BoardResult(Cycles(1000, 100, 500), _frames()),
+    reports = {
+        "report/estimate_network_performance.json": {
+            "critical_path_cycles": 100,
+            "max_cycles": 100,
+        },
+        "report/estimate_layer_resources.json": {
+            "total": {"LUT": 1000, "BRAM_18K": 10, "URAM": 0, "DSP": 4}
+        },
+        "report/rtlsim_performance.json": {
+            "cycles": 300,
+            "latency_cycles": 100,
+            "steady_state_cycles": 200,
+            "steady_state_frames": 2,
+        },
+        "report/post_synth_resources.json": {
+            "(top)": {"LUT": 9999, "BRAM_18K": 99, "URAM": 0, "DSP": 99},
+            "StreamingDataflowPartition_0_MVAU_0": {
+                "LUT": 1000,
+                "BRAM_18K": 10,
+                "URAM": 0,
+                "DSP": 4,
+            },
+        },
+        "report/ooc_synth_and_timing.json": {"fmax_mhz": 200.0, "WNS": 0.25},
+        "report/" + EXTERNAL_MEMORY_REPORT: {"external": False},
+    }
+    (root / "report").mkdir(parents=True, exist_ok=True)
+    for where, payload in reports.items():
+        if where in omit:
+            continue
+        (root / where).write_text(json.dumps(payload))
+    np.save(str(root / "expected_output.npy"), np.zeros((N_INPUTS, 4), dtype=np.int8))
+
+    (root / "verification_output").mkdir(exist_ok=True)
+    frames = _frames(count=N_INPUTS)
+    for index, frame in enumerate(frames):
+        np.save(
+            str(root / "verification_output" / ("verify_%s_%d_SUCCESS.npy" % (CPPSIM.value, index))),
+            frame[np.newaxis],
+        )
+    # stitched-IP rtlsim verifies the batch at once, so one file holds them all
+    np.save(
+        str(root / "verification_output" / ("verify_%s_0_SUCCESS.npy" % RTLSIM.value)),
+        np.stack(frames),
     )
-    by_hypothesis = {type(v.hypothesis): v.outcome for v in verdicts}
-    throughput = by_hypothesis[SimulationPredictsBoard]
-    assert isinstance(throughput, Failed) and "off-chip" in throughput.reason
-    assert isinstance(expect(by_hypothesis[BoardSemanticConservation]), Agreed)
+
+    {"VCK190": _vck190_deployment_tree, "KV260_SOM": _kv260_deployment_tree}.get(
+        board, _deployment_tree
+    )(root)
+    return str(root)
 
 
-def test_the_board_must_compute_what_rtlsim_computed():
-    verdicts = compare_board(
-        _analytic_result(),
-        _simulation_result(),
-        _hardware_result(),
-        BoardResult(Cycles(200, 100, 100), tuple(np.zeros(4, dtype=np.int8) for _ in range(2))),
+def test_a_build_is_ingested_into_an_archive_that_outlives_it(tmp_path):
+    """Every result set, read out of the copied evidence rather than the build.
+
+    The build directory is scratch under ``FINN_BUILD_DIR``; the archive is
+    what the card and the judge are given, so what they can resolve has to be
+    everything the hypotheses read.
+    """
+    output_dir = _build_tree(tmp_path / "build")
+    root = ingest(_spec("VCK190"), output_dir, str(tmp_path / "archives"))
+    archive = open_archive(root)
+
+    assert root == str(tmp_path / "archives" / "model")
+    assert present(archive) == {ResultSet.ANALYTIC, ResultSet.SIMULATION, ResultSet.HARDWARE}
+
+    facts = expect(facts_of(archive))
+    assert (facts.name, facts.board, facts.batch) == ("model", "VCK190", N_INPUTS)
+    assert facts.external_memory is False
+    assert facts.build_id == "build"
+
+    analytic, simulation = expect(analytic_of(archive)), expect(simulation_of(archive))
+    assert analytic.cycles == Cycles(100 + (N_INPUTS - 1) * 100, 100, 100)
+    assert analytic.utilisation.lut == 1000 and analytic.utilisation.ff is None
+    assert simulation.cycles == Cycles(300, 100, 100)
+    assert expect(hardware_of(archive)).achieved_clock_mhz == 200.0
+    # the accelerator, not the shell around it
+    assert expect(hardware_of(archive)).utilisation.lut == 1000
+
+    # the build directory is no longer needed to read any of it
+    shutil.rmtree(output_dir)
+    assert present(open_archive(root)) == present(archive)
+
+
+def test_the_evidence_a_verdict_was_derived_from_travels_with_it(tmp_path):
+    """Verbatim, under FINN's own names: the archive is re-readable without it."""
+    root = ingest(_spec("VCK190"), _build_tree(tmp_path / "build"), str(tmp_path / "archives"))
+    archive = open_archive(root)
+
+    for artifact, source in SOURCES.items():
+        where = expect(resolve(archive, artifact))
+        assert os.path.basename(where) == os.path.basename(source)
+    for artifact in DEPLOYMENT["VCK190"]:
+        assert isinstance(resolve(archive, artifact), Produced)
+    # every frame declared one by one, not only the concatenation
+    for index in range(N_INPUTS):
+        assert isinstance(
+            resolve(archive, verification_output(CPPSIM.value, index)), Produced
+        )
+
+
+def test_a_build_that_came_back_short_keeps_the_sets_it_did_produce(tmp_path):
+    """One unreadable report costs its own result set and no other.
+
+    A design that would not meet timing is still worth its estimate and its
+    simulation -- and the set it did cost says so by name, so nothing later
+    mistakes it for a build that was never asked for one.
+    """
+    output_dir = _build_tree(tmp_path / "build", omit=("report/rtlsim_performance.json",))
+    archive = open_archive(ingest(_spec("VCK190"), output_dir, str(tmp_path / "archives")))
+
+    assert present(archive) == {ResultSet.ANALYTIC, ResultSet.HARDWARE}
+    assert ResultSet.SIMULATION not in present(archive)
+    # declared Failed, not omitted: the set was owed and did not appear
+    for artifact in CONTENTS[ResultSet.SIMULATION]:
+        assert isinstance(resolve(archive, artifact), Failed)
+    unreadable = simulation_of(archive)
+    assert isinstance(unreadable, Failed)
+    assert "rtlsim_performance" in unreadable.reason
+
+
+def test_an_unreadable_memory_probe_withdraws_the_claim_it_cannot_support(tmp_path):
+    """``external_memory`` is True when it will not read.
+
+    The flag takes a design out of the board throughput claim, and a build we
+    cannot say rtlsim modelled is one the claim should not be made about. The
+    safe default is the one that costs a verdict, not the one that invents it.
+    """
+    output_dir = _build_tree(tmp_path / "build", omit=("report/" + EXTERNAL_MEMORY_REPORT,))
+    archive = open_archive(ingest(_spec("VCK190"), output_dir, str(tmp_path / "archives")))
+
+    assert expect(facts_of(archive)).external_memory is True
+    assert isinstance(resolve(archive, Artifact(Kind.EXTERNAL_MEMORY)), Failed)
+
+
+def test_the_frames_are_declared_in_index_order(tmp_path):
+    """Frame 10 is the eleventh frame; as text it sorts second.
+
+    cppsim writes one file per frame, so the order they are read in is the
+    order the two semantic hypotheses compare them in -- a sort by name would
+    refute a design that was right from frame 2 onwards.
+    """
+    directory = tmp_path / "build" / "verification_output"
+    directory.mkdir(parents=True)
+    for index in (0, 2, 10):
+        np.save(
+            str(directory / ("verify_%s_%d_SUCCESS.npy" % (CPPSIM.value, index))),
+            np.full(1, index, dtype=np.int8),
+        )
+    found = _verification(str(tmp_path / "build"), CPPSIM)
+    assert [index for index, _ in found] == [0, 2, 10]
+
+
+def test_a_frame_this_suite_cannot_number_is_named_rather_than_guessed(tmp_path):
+    directory = tmp_path / "build" / "verification_output"
+    directory.mkdir(parents=True)
+    (directory / ("verify_%s_partial_SUCCESS.npy" % CPPSIM.value)).write_bytes(b"")
+    with pytest.raises(ValueError, match="partial"):
+        _verification(str(tmp_path / "build"), CPPSIM)
+
+
+def test_a_board_finn_already_handles_declares_no_deployment(tmp_path):
+    """Nothing to send: FINN's own shell flow is the whole story for these.
+
+    No deployment artifacts at all, rather than artifacts declared ``Failed``:
+    nobody owed them, which is not the same as a shell build leaving a piece
+    out and must not be recorded as though it were.
+    """
+    output_dir = _build_tree(tmp_path / "build", board="V80")
+    archive = open_archive(ingest(_spec("Pynq-Z1"), output_dir, str(tmp_path / "archives")))
+
+    assert not any(
+        artifact.kind.value.startswith("deployment")
+        for fragment in archive.fragments.values()
+        for artifact in fragment
     )
-    frames = next(
-        v for v in verdicts if isinstance(v.hypothesis, BoardSemanticConservation)
+    assert present(archive) == {ResultSet.ANALYTIC, ResultSet.SIMULATION, ResultSet.HARDWARE}
+
+
+def test_an_archive_is_not_ingested_over_twice_by_accident(tmp_path):
+    """A second build into the same directory would merge two different builds."""
+    output_dir = _build_tree(tmp_path / "build")
+    ingest(_spec("VCK190"), output_dir, str(tmp_path / "archives"))
+    with pytest.raises(FileExistsError):
+        ingest(_spec("VCK190"), output_dir, str(tmp_path / "archives"))
+    ingest(_spec("VCK190"), output_dir, str(tmp_path / "archives"), force=True)
+
+
+def test_the_board_must_compute_what_rtlsim_computed(tmp_path):
+    """Exactly, and the refutation names the frames it was wrong on."""
+    wrong = _board_result(100, outputs=tuple(np.zeros(4, dtype=np.int8) for _ in range(2)))
+    outcome = expect(
+        evaluate(BoardSemanticConservation(), _archive(tmp_path, board=wrong))
     )
-    outcome = expect(frames.outcome)
     assert isinstance(outcome, Refuted) and "[0, 1]" in render(outcome.evidence)
 
 
@@ -1055,32 +1290,33 @@ def test_the_package_re_points_the_shells_config(tmp_path):
 # read is far too expensive to repeat, hence the shared ``built`` fixture.
 
 
-def _build(spec: BenchmarkSpec) -> BenchmarkResult:
-    """Build ``spec``, or skip every hypothesis about it."""
+def _build(spec: BenchmarkSpec, archives: str) -> Archive:
+    """Build ``spec`` into ``archives``, or skip every hypothesis about it."""
     try:
         # ModelWrapper asserts rather than raising when the path is not there
         spec.onnx()
     except (FileNotFoundError, AssertionError) as missing:
         pytest.skip("run models/download_models.sh: %s" % missing)
-    return benchmark(spec)
+    return open_archive(benchmark(spec, archives))
 
 
 @pytest.fixture(scope="session")
-def built():
-    """``built(spec)`` -> the one :class:`BenchmarkResult` for that model.
+def built(tmp_path_factory):
+    """``built(spec)`` -> the one :class:`Archive` for that model.
 
     A build is hours of synthesis and every hypothesis reads the same one, so it
-    happens once per session and its outcome -- result, skip or crash -- is
+    happens once per session and its outcome -- archive, skip or crash -- is
     replayed to each hypothesis. Memoised by name rather than left to a
     parametrised fixture, so the number of builds cannot depend on the order
     pytest happens to run the hypotheses in.
     """
-    cache: dict[str, BenchmarkResult | BaseException] = {}
+    archives = str(tmp_path_factory.mktemp("archives"))
+    cache: dict[str, Archive | BaseException] = {}
 
-    def run(spec: BenchmarkSpec) -> BenchmarkResult:
+    def run(spec: BenchmarkSpec) -> Archive:
         if spec.name not in cache:
             try:
-                cache[spec.name] = _build(spec)
+                cache[spec.name] = _build(spec, archives)
             except (Exception, pytest.skip.Exception) as outcome:
                 cache[spec.name] = outcome
         outcome = cache[spec.name]
@@ -1119,7 +1355,7 @@ def test_fps_target(spec, built):
     it wants a ``target_fps`` it can meet or a ``StepInjection`` that gets it
     there -- not a budget quietly widened until it passed.
     """
-    assert_agreed(evaluate(FpsTarget(round(target_cycles(spec.config))), built(spec)))
+    assert_agreed(evaluate(FpsTarget(), built(spec)))
 
 
 @hypothesis
@@ -1155,25 +1391,3 @@ def test_utilisation_correspondence(spec, resource, built):
 def test_semantic_conservation(spec, built):
     """[Semantic Conservation] cppsim and rtlsim agree within 10%, frame for frame."""
     assert_agreed(evaluate(SimulationSemanticConservation(), built(spec)))
-
-
-@hypothesis
-def test_board_package(spec, built):
-    """[Board Package] the build shipped something the card can run.
-
-    Not a hypothesis about the design -- the two hypotheses about what the card
-    does are asserted there, by the package, and never come back. This is the
-    claim that the package exists and holds its four parts, which is the last
-    thing the build host is in a position to say.
-    """
-    if backend_for(spec.config.device.board) is None:
-        pytest.skip(
-            "%s has no board backend: FINN's own shell flow is all of it"
-            % spec.config.device.board
-        )
-    package = expect(built(spec).package)
-    with zipfile.ZipFile(package.path) as archive:
-        names = set(archive.namelist())
-    for part in ("__main__.py", "package.json", "results/analytic.json"):
-        assert part in names, "%s holds no %s" % (package.path, part)
-    assert any(name.startswith("deployment/bitstreams/") for name in names)
