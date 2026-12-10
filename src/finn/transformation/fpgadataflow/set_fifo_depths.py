@@ -93,7 +93,8 @@ def get_signal(sim, keyw):
 
 
 def optimize_depth(depth):
-    return max(2, int(depth))
+    # Add 1: a simultaneous pop & push still needs an extra slot.
+    return max(2, int(depth) + 1)
 
 
 class RemoveShallowFIFOs(Transformation):
