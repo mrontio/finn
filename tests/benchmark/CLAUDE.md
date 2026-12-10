@@ -66,6 +66,48 @@ data StepInjection = StepInjection
                      , after   :: Map Anchor [Step]
                      }
 
+-- The Archive
+-- One directory per spec, written by three legs that never edit each other's
+-- work. Resolution is the union of the manifest fragments: a key in no
+-- fragment, an entry declared Failed, a declared file that is absent and two
+-- fragments claiming one artifact are four different failures, not one.
+newtype Archive = Archive FilePath
+type RelPath    = FilePath             -- from the archive root, always
+
+data Kind     = Facts | Report | EstimateNetworkPerformance | ... -- see lib/archive.py
+data Artifact = Artifact Kind [String] -- Kind plus what distinguishes it
+type Manifest = Map Artifact (Stage RelPath)
+
+openArchive   :: FilePath -> IO Archive          -- every manifest.<leg>.json in it
+writeManifest :: FilePath -> Leg -> Manifest -> IO FilePath
+resolve       :: Archive -> Artifact -> Stage FilePath
+
+--- What is neither estimate nor measurement
+data Facts = Facts
+             { name, board    :: String
+             , clockPeriodNs  :: Double
+             , targetFps      :: Int
+             , batch          :: Int
+             , externalMemory :: Bool      -- read off the graph, not off synthesis
+             , buildId        :: String
+             , suiteCommit    :: Maybe String }
+cycleBudget :: Facts -> Double             -- derived, never stored
+
+--- The four bodies of evidence, and which hypothesis is a claim over which
+data ResultSet = Analytic | Simulation | Hardware | Board
+contents :: ResultSet -> [Artifact]
+requires :: Hypothesis -> [ResultSet]
+present  :: Archive -> Set ResultSet
+missing  :: Hypothesis -> Archive -> [ResultSet]
+
+--- Readers: one result set each, or the reason it is not one
+facts      :: Archive -> Stage Facts
+analytic   :: Archive -> Stage AnalyticResult
+simulation :: Archive -> Stage SimulationResult
+hardware   :: Archive -> Stage HardwareResult
+board      :: Archive -> Stage BoardResult
+report     :: Archive -> Stage FilePath    -- the whole of what a plotter is owed
+
 -- Artifact Specification
 
 --- Artifact payloads

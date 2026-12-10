@@ -18,6 +18,35 @@ import numpy as np
 import os
 import zipfile
 from boards.v80.execute import _xfer_config
+from lib.archive import (
+    CONTENTS,
+    REQUIRES,
+    SCHEMA,
+    Archive,
+    Artifact,
+    Facts,
+    Kind,
+    ResultSet,
+    cycle_budget,
+    dump_analytic,
+    dump_board,
+    dump_hardware,
+    dump_simulation,
+    key,
+    missing,
+    open_archive,
+    parse_key,
+    present,
+    read_facts,
+    resolve,
+    verification_output,
+    write_facts,
+    write_manifest,
+)
+from lib.archive import analytic as analytic_of
+from lib.archive import hardware as hardware_of
+from lib.archive import report as report_of
+from lib.archive import simulation as simulation_of
 from lib.board import (
     BACKENDS,
     Deployment,
@@ -36,8 +65,10 @@ from lib.report import (
     AnalyticPredictsThroughput,
     AnalyticPredictsUtilisation,
     AnalyticResult,
+    BoardHypothesis,
     BoardResult,
     BoardSemanticConservation,
+    BuildHypothesis,
     Cycles,
     Failed,
     FpsTarget,
@@ -84,7 +115,7 @@ from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
 from qonnx.util.basic import qonnx_make_model
 from types import SimpleNamespace
-from typing import Any, TypeVar, assert_never
+from typing import Any, TypeVar, assert_never, get_args
 
 from benchmark import BenchmarkResult, BenchmarkSpec, _package, benchmark, evaluate
 
@@ -601,6 +632,176 @@ def test_the_worst_drift_is_what_the_tolerance_thresholds():
     assert max_relative_drift(scaled, frames) == pytest.approx(SEMANTIC_TOL / 2)
     # a reference element of zero the other side missed is infinitely far off
     assert max_relative_drift((np.ones(2),), (np.zeros(2),)) == float("inf")
+
+
+# --- the archive -----------------------------------------------------------
+#
+# A directory three machines write into and none of them edits another's work.
+# Everything here is over a fabricated one: what the legs put in it is their
+# business, and this is the algebra that holds whatever they put.
+
+
+def _facts(**overrides) -> Facts:
+    return Facts(
+        **(
+            dict(
+                name="model",
+                board="VCK190",
+                clock_period_ns=5.0,
+                target_fps=100,
+                batch=2,
+                external_memory=False,
+                build_id="0123456789ab",
+            )
+            | overrides
+        )
+    )
+
+
+def _archive(tmp_path, *, board: bool = False, **results) -> Archive:
+    """An archive holding the three build sets, and the card's if asked for.
+
+    The sets are the same hand-made ones the verdicts are decided from above, so
+    a test can say what it is about by naming only the set it changes.
+    """
+    root = str(tmp_path)
+    produced = dict(
+        analytic=_analytic_result(), simulation=_simulation_result(), hardware=_hardware_result()
+    ) | results
+    build: dict = {Artifact(Kind.FACTS): Produced(os.path.basename(write_facts(root, _facts())))}
+    build |= dump_analytic(root, produced["analytic"])
+    build |= dump_simulation(root, produced["simulation"])
+    build |= dump_hardware(root, produced["hardware"])
+    write_manifest(root, "build", build)
+    if board:
+        write_manifest(
+            root,
+            "board",
+            dump_board(root, BoardResult(Cycles(200, 100, 100), _frames()), {"batch": 2}),
+        )
+    return open_archive(root)
+
+
+@pytest.mark.parametrize(
+    "artifact",
+    [Artifact(Kind.FACTS), Artifact(Kind.DEPLOYMENT_HANDOFF), verification_output("cppsim", 10)],
+)
+def test_an_artifact_is_its_manifest_key(artifact):
+    """The key is the schema, so it has to survive the round trip exactly."""
+    assert parse_key(key(artifact)) == artifact
+
+
+def test_resolution_is_the_union_of_the_fragments(tmp_path):
+    """Two legs, two declarations, one archive that answers for both."""
+    archive = _archive(tmp_path, board=True)
+    assert set(archive.fragments) == {"board", "build"}
+    for artifact in (Artifact(Kind.ANALYTIC_CYCLES), Artifact(Kind.BOARD_OUTPUTS)):
+        assert isinstance(resolve(archive, artifact), Produced)
+    assert present(archive) == set(ResultSet)
+
+
+def test_two_legs_declaring_one_artifact_is_a_failure(tmp_path):
+    """Not last-writer-wins: the legs have disjoint jobs, so an overlap means
+    this archive is a merge of two builds that were never the same build."""
+    _archive(tmp_path)
+    write_manifest(str(tmp_path), "board", {Artifact(Kind.ANALYTIC_CYCLES): Produced("x.json")})
+    outcome = resolve(open_archive(str(tmp_path)), Artifact(Kind.ANALYTIC_CYCLES))
+    assert isinstance(outcome, Failed) and "merges two builds" in outcome.reason
+
+
+def test_what_was_owed_and_what_nobody_owed_do_not_read_the_same(tmp_path):
+    """Three ways to have nothing, and a record that says which."""
+    write_manifest(
+        str(tmp_path),
+        "build",
+        {
+            Artifact(Kind.RTLSIM_PERFORMANCE): Failed("the build did not write it"),
+            Artifact(Kind.FACTS): Produced("facts.json"),
+        },
+    )
+    archive = open_archive(str(tmp_path))
+    reasons = {
+        kind: resolve(archive, Artifact(kind)).reason
+        for kind in (Kind.RTLSIM_PERFORMANCE, Kind.FACTS, Kind.REPORT)
+    }
+    assert "the build did not write it" in reasons[Kind.RTLSIM_PERFORMANCE]
+    assert "which is not there" in reasons[Kind.FACTS]
+    assert "no leg declares" in reasons[Kind.REPORT]
+
+
+def test_the_facts_are_refused_when_they_are_not_this_schema(tmp_path):
+    """``external_memory`` moved out of the hardware result, so an archive from
+    before that reads as a design that never touched off-chip memory."""
+    facts = _facts()
+    path = write_facts(str(tmp_path), facts)
+    assert read_facts(path) == facts
+    assert cycle_budget(facts) == pytest.approx(2.0e6)
+
+    with open(path) as source:
+        payload = json.load(source)
+    with open(path, "w") as out:
+        json.dump(payload | {"schema": SCHEMA - 1}, out)
+    with pytest.raises(ValueError):
+        read_facts(path)
+
+
+def test_every_hypothesis_declares_what_it_needs():
+    """The matrix the suite was specified by, kept answerable for every member.
+
+    A hypothesis absent from ``REQUIRES`` would raise rather than report, and
+    one that declares nothing would be judged against an empty archive.
+    """
+    stated = set(get_args(BuildHypothesis)) | set(get_args(BoardHypothesis))
+    assert stated == set(REQUIRES)
+    assert all(REQUIRES.values())
+    assert set(CONTENTS) == set(ResultSet)
+
+
+def test_a_hypothesis_names_the_result_sets_its_archive_has_not_got(tmp_path):
+    """A build-only archive can decide four of the nine and must say so for the
+    other five, rather than refuting them for want of a card."""
+    archive = _archive(tmp_path)
+    assert present(archive) == set(ResultSet) - {ResultSet.BOARD}
+    assert missing(AnalyticPredictsUtilisation(Resource.LUT), archive) == []
+    assert missing(SimulationPredictsBoard(), archive) == [ResultSet.BOARD]
+    assert missing(FpsTarget(100), archive) == [ResultSet.BOARD]
+
+
+def test_the_result_sets_survive_the_archive_unchanged(tmp_path):
+    """The frames the card compares are rtlsim's own, bit for bit.
+
+    ``ff`` is ``None`` on every analytic result there is and has to stay
+    ``None`` rather than become a zero; a float that round-tripped through
+    decimal text would not compare equal; and ``arr_10`` sorts before ``arr_2``
+    as text, so frame 10 is only the eleventh frame if it is read by number.
+    """
+    frames = tuple(np.arange(3, dtype=np.int8) + frame for frame in range(12))
+    written = AnalyticResult(Cycles(300, 100, 7), Utilisation(1, None, 2, 3, 4), frames)
+    archive = _archive(
+        tmp_path,
+        analytic=written,
+        simulation=_simulation_result(outputs=frames),
+        hardware=_hardware_result(),
+    )
+
+    read = expect(analytic_of(archive))
+    assert read.cycles == written.cycles
+    assert read.utilisation == written.utilisation and read.utilisation.ff is None
+    assert differing_frames(read.outputs, frames) == []
+    assert read.outputs[0].dtype == np.int8
+    assert np.array_equal(expect(simulation_of(archive)).outputs[10], frames[10])
+    assert expect(hardware_of(archive)) == _hardware_result()
+
+
+def test_the_report_is_reached_like_anything_else(tmp_path):
+    """The whole of what this suite offers whatever parses it next: a path,
+    through the manifest, so nothing downstream learns the layout."""
+    archive = _archive(tmp_path)
+    assert isinstance(report_of(archive), Failed)
+
+    (tmp_path / "report.json").write_text("{}")
+    write_manifest(str(tmp_path), "judge", {Artifact(Kind.REPORT): Produced("report.json")})
+    assert report_of(open_archive(str(tmp_path))) == Produced(str(tmp_path / "report.json"))
 
 
 def test_a_board_with_no_backend_is_not_packaged():
