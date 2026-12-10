@@ -250,9 +250,76 @@ class BoardSemanticConservation:
 
 BoardHypothesis = SimulationPredictsBoard | BoardSemanticConservation
 
-#: What was compared, in the words a reader of the report needs. An alias
-#: rather than a wrapper, for the reason :data:`Outputs` is one.
-Evidence = str
+# --- what was compared ------------------------------------------------------
+#
+# The sentence is derived from the numbers rather than stored beside them: the
+# report is parsed as well as read, and a consumer that has to pull "estimated
+# 1572864 cycles/frame" back out of prose is reading a format nobody declared.
+
+#: Which sentence an :class:`Evidence` is said in. A key into :data:`_PHRASING`
+#: rather than the template itself, so what crosses to the card and into the
+#: report is a short name and not a format string.
+FPS_TARGET = "fps_target"
+ANALYTIC_CYCLES = "analytic_cycles"
+UTILISATION = "utilisation"
+BOARD_CYCLES = "board_cycles"
+FRAME_DRIFT = "frame_drift"
+
+#: ``phrasing -> (number format, template)``. The one place a verdict is put
+#: into words, so :func:`render` has no branches and the prose cannot drift
+#: from the numbers under it. A template may name ``measured``, ``reference``,
+#: ``drift``, ``unit``, ``tolerance``, ``tolerance_pct`` and ``note``.
+_PHRASING = {
+    FPS_TARGET: ("%d", "{measured} {unit} simulated, {reference} allowed"),
+    ANALYTIC_CYCLES: ("%d", "estimated {measured} {unit}, simulated {reference} ({drift})"),
+    UTILISATION: ("%g", "{unit}: estimated {measured}, built {reference} ({drift})"),
+    BOARD_CYCLES: (
+        "%d",
+        "simulated {reference} {unit}, measured {measured} ({drift}); {note}",
+    ),
+    FRAME_DRIFT: ("%.3g", "{note}: worst {unit} {measured}, allowed {tolerance}"),
+}
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """The numbers that decided a hypothesis, and the name of how to say them.
+
+    ``reference`` is the yardstick -- the denominator :func:`within` divides by
+    -- and ``measured`` the quantity under test. Which side is which decides
+    every borderline verdict, so it is a field and not a convention.
+
+    ``note`` is what is context rather than claim: the fmax a utilisation was
+    signed off at, the frames two sides differed on, the estimate a board
+    measurement is read beside. It is said in the sentence where the sentence
+    asks for it and carried in the record either way.
+    """
+
+    phrasing: str
+    measured: float | None = None
+    reference: float | None = None
+    unit: str = ""
+    tolerance: float | None = None
+    note: str = ""
+
+
+def render(evidence: Evidence) -> str:
+    """The evidence as the one line a reader of the report sees."""
+    number, template = _PHRASING[evidence.phrasing]
+
+    def shown(value: float | None) -> str:
+        return "n/a" if value is None else number % value
+
+    comparable = evidence.measured is not None and evidence.reference is not None
+    return template.format(
+        measured=shown(evidence.measured),
+        reference=shown(evidence.reference),
+        drift=drift(evidence.measured, evidence.reference) if comparable else "n/a",
+        unit=evidence.unit,
+        tolerance=shown(evidence.tolerance),
+        tolerance_pct="n/a" if evidence.tolerance is None else "%g" % (100.0 * evidence.tolerance),
+        note=evidence.note,
+    )
 
 
 @dataclass(frozen=True)
@@ -320,6 +387,35 @@ def differing_frames(left: Outputs, right: Outputs, tolerance: float = 0.0) -> l
         if one.shape != other.shape
         or not np.allclose(one, other, rtol=tolerance, atol=0.0)
     ]
+
+
+def max_relative_drift(left: Outputs, right: Outputs) -> float | None:
+    """The worst elementwise ``|l - r| / |r|`` across the frames.
+
+    Exactly the quantity ``np.allclose(rtol=tol, atol=0.0)`` thresholds, so the
+    two semantic hypotheses can state how far apart the frames were without the
+    number moving a verdict :func:`differing_frames` already decided.
+
+    ``None`` where the two sides are not comparable at all -- a different number
+    of frames, or a frame of a different shape -- which is what that function
+    returns ``None`` for. ``inf`` where a reference element is zero and the
+    other side's is not, which is what ``allclose`` makes of it too.
+    """
+    if len(left) != len(right):
+        return None
+    worst = 0.0
+    for one, other in zip(left, right):
+        if one.shape != other.shape:
+            return None
+        reference, delta = np.abs(other), np.abs(one - other)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            relative = np.where(
+                reference != 0, delta / np.where(reference != 0, reference, 1.0),
+                np.where(delta != 0, np.inf, 0.0),
+            )
+        if relative.size:
+            worst = max(worst, float(relative.max()))
+    return worst
 
 
 # --- crossing to the board -------------------------------------------------

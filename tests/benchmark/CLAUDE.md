@@ -163,7 +163,18 @@ data BuildHypothesis -- Checked in software
 data BoardHypothesis -- Checked in hardware (on the board)
     = SimulationPredictsBoard
     | BoardSemanticConservation
-newtype Evidence = Evidence String   -- the numbers compared, for the report
+-- The numbers compared, for the report. A record and not a sentence: the
+-- report is parsed as well as read, and `reference` is the yardstick `within`
+-- divides by, so which side is which is a field and not a convention.
+data Evidence = Evidence
+                { phrasing  :: String          -- names the sentence, not the format
+                , measured  :: Maybe Double
+                , reference :: Maybe Double
+                , unit      :: String
+                , tolerance :: Maybe Double
+                , note      :: String }
+render           :: Evidence -> String
+maxRelativeDrift :: Outputs -> Outputs -> Maybe Double
 data Outcome = Agreed Evidence | Refuted Evidence
 data Verdict h = Verdict h (Stage Outcome)
 data BoardReport = BoardReport BoardResult [Verdict BoardHypothesis]

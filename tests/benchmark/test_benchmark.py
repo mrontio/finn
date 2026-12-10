@@ -30,6 +30,7 @@ from lib.config import Config, Device, N_INPUTS
 from lib.report import (
     ESTIMATED,
     SEMANTIC_TOL,
+    UTILISATION_TOL,
     Agreed,
     AnalyticPredictsLatency,
     AnalyticPredictsThroughput,
@@ -55,7 +56,10 @@ from lib.report import (
     differing_frames,
     dump_results,
     load_results,
+    max_relative_drift,
     ram_kib,
+    render,
+    within,
 )
 from lib.result import DEPLOYMENT_CONTENTS, _accelerator, _deployment
 from lib.steps import (
@@ -123,7 +127,7 @@ def assert_agreed(stage: Stage[Outcome]) -> None:
     the two numbers that refuted it without anyone re-running the build.
     """
     outcome = expect(stage)
-    assert isinstance(outcome, Agreed), outcome.evidence
+    assert isinstance(outcome, Agreed), render(outcome.evidence)
 
 
 # --- the harness itself ----------------------------------------------------
@@ -493,7 +497,110 @@ def test_the_two_kinds_of_block_are_counted_in_the_same_unit():
 def test_a_hypothesis_states_the_numbers_that_decided_it(hypothesis, result, agreed):
     outcome = expect(evaluate(hypothesis, result))
     assert isinstance(outcome, Agreed if agreed else Refuted)
-    assert outcome.evidence
+    assert render(outcome.evidence)
+
+
+@pytest.mark.parametrize(
+    "hypothesis,measured,reference,unit,tolerance",
+    [
+        (FpsTarget(120), 100, 120, "cycles/frame", None),
+        (AnalyticPredictsThroughput(), 100, 100, "cycles/frame", 0.10),
+        (AnalyticPredictsLatency(), 100, 100, "cycles of latency", 0.10),
+        (AnalyticPredictsUtilisation(Resource.LUT), 1000, 1050, "lut", 0.10),
+        (AnalyticPredictsUtilisation(Resource.RAM), 22.5, 24.75, "ram", 0.10),
+        (SimulationSemanticConservation(), 0.0, None, "relative drift", 0.10),
+    ],
+)
+def test_the_evidence_names_the_two_numbers_it_compared(
+    hypothesis, measured, reference, unit, tolerance
+):
+    """The evidence is a record, so a reader of the report parses it.
+
+    ``reference`` is the yardstick in every arm -- the denominator ``within``
+    divides by -- and ``measured`` the quantity under test. Pinning the pair per
+    hypothesis is what stops the two silently swapping.
+    """
+    evidence = expect(evaluate(hypothesis, _result())).evidence
+    assert (evidence.measured, evidence.reference) == (measured, reference)
+    assert (evidence.unit, evidence.tolerance) == (unit, tolerance)
+
+
+def test_a_tolerance_is_measured_against_the_reference():
+    """324 KiB estimated against 360 KiB built sits exactly on the 10% line.
+
+    One way round that is agreement and the other is a refutation, so this is
+    the case that catches the denominator being flipped -- which no amount of
+    comfortably-inside-tolerance fixture would.
+    """
+    outcome = expect(
+        evaluate(
+            AnalyticPredictsUtilisation(Resource.RAM),
+            _result(
+                analytic=Produced(_analytic_result(bram=144, uram=0)),
+                hardware=Produced(_hardware_result(bram=0, uram=10)),
+            ),
+        )
+    )
+    evidence = outcome.evidence
+    assert (evidence.measured, evidence.reference) == (324.0, 360.0)
+    assert isinstance(outcome, Agreed)
+    assert not within(evidence.reference, evidence.measured, UTILISATION_TOL)
+
+
+@pytest.mark.parametrize(
+    "hypothesis,sentence",
+    [
+        (FpsTarget(120), "100 cycles/frame simulated, 120 allowed"),
+        (AnalyticPredictsThroughput(), "estimated 100 cycles/frame, simulated 100 (+0.0%)"),
+        (
+            AnalyticPredictsLatency(),
+            "estimated 100 cycles of latency, simulated 100 (+0.0%)",
+        ),
+        (AnalyticPredictsUtilisation(Resource.LUT), "lut: estimated 1000, built 1050 (-4.8%)"),
+        (AnalyticPredictsUtilisation(Resource.RAM), "ram: estimated 22.5, built 24.75 (-9.1%)"),
+        (
+            SimulationSemanticConservation(),
+            "2 frames, cppsim against rtlsim: worst relative drift 0, allowed 0.1",
+        ),
+    ],
+)
+def test_render_says_the_evidence_in_one_line(hypothesis, sentence):
+    """What a reader at a terminal sees, derived from the record rather than
+    stored beside it, so the prose cannot drift from the numbers under it."""
+    assert render(expect(evaluate(hypothesis, _result())).evidence) == sentence
+
+
+def test_the_board_evidence_reads_as_it_always_did():
+    verdicts = compare_board(
+        _analytic_result(),
+        _simulation_result(),
+        _hardware_result(),
+        BoardResult(Cycles(200, 100, 102), _frames()),
+    )
+    said = {type(v.hypothesis).__name__: render(expect(v.outcome).evidence) for v in verdicts}
+    assert said["SimulationPredictsBoard"] == (
+        "simulated 100 cycles/frame, measured 102 (+2.0%); "
+        "estimated 100, fmax 250.0 MHz (WNS 1.000 ns)"
+    )
+    assert said["BoardSemanticConservation"] == (
+        "2 frames, rtlsim for rtlsim: worst relative drift 0, allowed 0"
+    )
+
+
+def test_the_worst_drift_is_what_the_tolerance_thresholds():
+    """The number ``np.allclose(rtol=tol, atol=0.0)`` decides on, reported.
+
+    ``None`` where the two sides are not comparable at all, which is not the
+    same as agreeing: a frame count that does not match has no drift to state.
+    """
+    frames = _frames()
+    assert max_relative_drift(frames, frames) == 0.0
+    assert max_relative_drift(frames, _frames(count=1)) is None
+    assert max_relative_drift((np.zeros(4),), (np.zeros(3),)) is None
+    scaled = tuple(frame * (1.0 + SEMANTIC_TOL / 2) for frame in frames)
+    assert max_relative_drift(scaled, frames) == pytest.approx(SEMANTIC_TOL / 2)
+    # a reference element of zero the other side missed is infinitely far off
+    assert max_relative_drift((np.ones(2),), (np.zeros(2),)) == float("inf")
 
 
 def test_a_board_with_no_backend_is_not_packaged():
@@ -713,7 +820,7 @@ def test_the_board_must_compute_what_rtlsim_computed():
         v for v in verdicts if isinstance(v.hypothesis, BoardSemanticConservation)
     )
     outcome = expect(frames.outcome)
-    assert isinstance(outcome, Refuted) and "[0, 1]" in outcome.evidence
+    assert isinstance(outcome, Refuted) and "[0, 1]" in render(outcome.evidence)
 
 
 def test_the_cards_counters_read_back_as_cycles():

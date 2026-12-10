@@ -33,14 +33,19 @@ from lib.config import (
     VerificationInput,
 )
 from lib.report import (
+    ANALYTIC_CYCLES,
     ANALYTIC_TOL,
+    FPS_TARGET,
+    FRAME_DRIFT,
     SEMANTIC_TOL,
+    UTILISATION,
     UTILISATION_TOL,
     Agreed,
     AnalyticPredictsLatency,
     AnalyticPredictsThroughput,
     AnalyticPredictsUtilisation,
     BuildHypothesis,
+    Evidence,
     Failed,
     FpsTarget,
     Outcome,
@@ -49,7 +54,7 @@ from lib.report import (
     SimulationSemanticConservation,
     StageFailed,
     differing_frames,
-    drift,
+    max_relative_drift,
     require,
     used,
     within,
@@ -233,11 +238,12 @@ def evaluate(hypothesis: BuildHypothesis, result: BenchmarkResult) -> Stage[Outc
         """The estimate against the simulation on one of the three cycle counts."""
         estimated = getattr(require(result.analytic).cycles, field)
         simulated = getattr(require(result.simulation).cycles, field)
-        evidence = "estimated %d %s, simulated %d (%s)" % (
-            estimated,
-            unit,
-            simulated,
-            drift(estimated, simulated),
+        evidence = Evidence(
+            ANALYTIC_CYCLES,
+            measured=estimated,
+            reference=simulated,
+            unit=unit,
+            tolerance=ANALYTIC_TOL,
         )
         return Produced(
             Agreed(evidence) if within(estimated, simulated, ANALYTIC_TOL) else Refuted(evidence)
@@ -247,7 +253,9 @@ def evaluate(hypothesis: BuildHypothesis, result: BenchmarkResult) -> Stage[Outc
         match hypothesis:
             case FpsTarget(budget):
                 reached = require(result.simulation).cycles.steady_state
-                evidence = "%d cycles/frame simulated, %d allowed" % (reached, budget)
+                evidence = Evidence(
+                    FPS_TARGET, measured=reached, reference=budget, unit="cycles/frame"
+                )
                 return Produced(Agreed(evidence) if reached <= budget else Refuted(evidence))
 
             case AnalyticPredictsThroughput():
@@ -263,11 +271,15 @@ def evaluate(hypothesis: BuildHypothesis, result: BenchmarkResult) -> Stage[Outc
                     raise StageFailed(
                         "%s: estimated %s, built %s" % (resource.value, estimated, built)
                     )
-                evidence = "%s: estimated %g, built %g (%s)" % (
-                    resource.value,
-                    estimated,
-                    built,
-                    drift(estimated, built),
+                hardware = require(result.hardware)
+                evidence = Evidence(
+                    UTILISATION,
+                    measured=estimated,
+                    reference=built,
+                    unit=resource.value,
+                    tolerance=UTILISATION_TOL,
+                    note="fmax %.1f MHz (WNS %.3f ns)"
+                    % (hardware.achieved_clock_mhz, hardware.wns_ns),
                 )
                 return Produced(
                     Agreed(evidence)
@@ -280,22 +292,19 @@ def evaluate(hypothesis: BuildHypothesis, result: BenchmarkResult) -> Stage[Outc
                 rtlsim = require(result.simulation).outputs
                 differ = differing_frames(cppsim, rtlsim, SEMANTIC_TOL)
                 if differ is None:
-                    return Produced(
-                        Refuted("%d cppsim frames, %d rtlsim" % (len(cppsim), len(rtlsim)))
-                    )
-                if differ:
-                    return Produced(
-                        Refuted(
-                            "cppsim and rtlsim differ by more than %g%% on frames %s"
-                            % (100.0 * SEMANTIC_TOL, differ)
-                        )
-                    )
-                return Produced(
-                    Agreed(
-                        "%d frames, cppsim within %g%% of rtlsim"
-                        % (len(rtlsim), 100.0 * SEMANTIC_TOL)
-                    )
+                    note = "%d cppsim frames, %d rtlsim" % (len(cppsim), len(rtlsim))
+                elif differ:
+                    note = "cppsim and rtlsim differ on frames %s" % differ
+                else:
+                    note = "%d frames, cppsim against rtlsim" % len(rtlsim)
+                evidence = Evidence(
+                    FRAME_DRIFT,
+                    measured=max_relative_drift(cppsim, rtlsim),
+                    unit="relative drift",
+                    tolerance=SEMANTIC_TOL,
+                    note=note,
                 )
+                return Produced(Agreed(evidence) if differ == [] else Refuted(evidence))
 
             case _:
                 assert_never(hypothesis)

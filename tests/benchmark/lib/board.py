@@ -24,6 +24,8 @@ import zipfile
 from dataclasses import dataclass
 
 from .report import (
+    BOARD_CYCLES,
+    FRAME_DRIFT,
     HARDWARE_TOL,
     RESULTS_DIR,
     Agreed,
@@ -31,18 +33,19 @@ from .report import (
     BoardHypothesis,
     BoardResult,
     BoardSemanticConservation,
+    Evidence,
     Failed,
     HardwareResult,
-    Outcome,
     Produced,
     Refuted,
     SimulationPredictsBoard,
     SimulationResult,
     Verdict,
     differing_frames,
-    drift,
     dump_results,
     load_results,
+    max_relative_drift,
+    render,
     within,
 )
 
@@ -247,32 +250,41 @@ def compare_board(
     where the weights were read from has no bearing on what the card computed.
     """
     measured, predicted = board.cycles.steady_state, simulation.cycles.steady_state
-    throughput = (
-        "simulated %d cycles/frame, measured %d (%s); estimated %d, fmax %.1f MHz (WNS %.3f ns)"
-        % (
-            predicted,
-            measured,
-            drift(measured, predicted),
-            analytic.cycles.steady_state,
-            hardware.achieved_clock_mhz,
-            hardware.wns_ns,
-        )
+    throughput = Evidence(
+        BOARD_CYCLES,
+        measured=measured,
+        reference=predicted,
+        unit="cycles/frame",
+        tolerance=HARDWARE_TOL,
+        note="estimated %d, fmax %.1f MHz (WNS %.3f ns)"
+        % (analytic.cycles.steady_state, hardware.achieved_clock_mhz, hardware.wns_ns),
     )
 
     differ = differing_frames(simulation.outputs, board.outputs)
     if differ is None:
-        frames: Outcome = Refuted(
-            "%d rtlsim frames, %d from the board" % (len(simulation.outputs), len(board.outputs))
+        note = "%d rtlsim frames, %d from the board" % (
+            len(simulation.outputs),
+            len(board.outputs),
         )
     elif differ:
-        frames = Refuted("rtlsim and the board differ on frames %s" % differ)
+        note = "rtlsim and the board differ on frames %s" % differ
     else:
-        frames = Agreed("%d frames, rtlsim for rtlsim" % len(board.outputs))
+        note = "%d frames, rtlsim for rtlsim" % len(board.outputs)
+    frames = Evidence(
+        FRAME_DRIFT,
+        measured=max_relative_drift(board.outputs, simulation.outputs),
+        unit="relative drift",
+        tolerance=0.0,
+        note=note,
+    )
 
     return [
         Verdict(
             SimulationPredictsBoard(),
-            Failed("the design reaches off-chip, which rtlsim does not model: " + throughput)
+            Failed(
+                "the design reaches off-chip, which rtlsim does not model: "
+                + render(throughput)
+            )
             if hardware.external_memory
             else Produced(
                 Agreed(throughput)
@@ -280,7 +292,10 @@ def compare_board(
                 else Refuted(throughput)
             ),
         ),
-        Verdict(BoardSemanticConservation(), Produced(frames)),
+        Verdict(
+            BoardSemanticConservation(),
+            Produced(Agreed(frames) if differ == [] else Refuted(frames)),
+        ),
     ]
 
 

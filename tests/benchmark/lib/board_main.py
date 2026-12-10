@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     from lib.board import host_for, run_package
-    from lib.report import Agreed, Failed
+    from lib.report import Agreed, Failed, render
 
     report = run_package(
         root,
@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     for verdict in report.verdicts:
         stage = verdict.outcome
         withdrawn = isinstance(stage, Failed)
-        evidence = stage.reason if withdrawn else stage.value.evidence
+        evidence = stage.reason if withdrawn else render(stage.value.evidence)
         held = not withdrawn and isinstance(stage.value, Agreed)
         refuted = refuted or not (held or withdrawn)
         name = type(verdict.hypothesis).__name__
