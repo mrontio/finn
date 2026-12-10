@@ -8,7 +8,7 @@ of an archive directory and nothing more. What is left here is the half that is
 about the *card*: which backend drives it, and what that backend has to be told
 about how it is attached.
 
-The card measures and does not judge: :func:`run_package` returns a
+The card measures and does not judge: :func:`run_board` returns a
 :class:`~lib.report.BoardResult` and nothing more, because every hypothesis is
 a claim about an archive holding all four result sets and :mod:`lib.judge`
 reaches them back at the repo.
@@ -109,9 +109,7 @@ def host_for(root: str, pci_bus: str, queue_max: int) -> HostConfig:
     return V80Host(pci_bus=pci_bus, queue_max=queue_max) if _board(root) == "V80" else PynqHost()
 
 
-def run_package(
-    root: str, host: HostConfig, batch_size: BatchSize, backend=None
-) -> BoardResult:
+def run_board(root: str, host: HostConfig, batch_size: BatchSize, backend=None) -> BoardResult:
     """Run the extracted archive on the card and return what it measured.
 
     No verdict: every hypothesis is a claim about an archive holding all four

@@ -22,7 +22,8 @@ The FINN benchmark suite builds a set of reference models (the former `finn-exam
 - One build per spec. Every hypothesis reads that same `Archive`, because a build is hours of synthesis.
 - A model directory exports `SPEC` or `SPECS` and its own steps. Nothing registers it: `test_benchmark.discover()` imports every directory holding an `__init__.py`.
 - The declaration is per leg, not per step: `lib/result.py` holds the build's artifact table (`SOURCES`, `DEPLOYMENT`) and `ingest` fails by naming the artifact that is missing. Nothing downstream of ingest reconstructs a path; it resolves one out of a manifest. A `GenerateStep` declaring its own artifacts would cover the two steps this suite injects and none of FINN's twenty, which is not a declaration layer.
-- The card measures and the repo judges. `runPackage` runs on the machine holding the card, after synthesis, with privileges the build does not have, and returns a `BoardResult` and no verdict. Every hypothesis is a claim over one `Archive` and is reached by `evaluate` back here, which is what keeps one set of tolerances over a run even when the archive travelled with an older copy of them.
+- Three legs are separate arrows over one archive. Each writes its own manifest fragment and never edits another's; `boardRun` re-packs *beside* its input rather than into it, so the evidence a leg was given is still there, byte for byte, afterwards — which is what makes a second run a second run rather than a different build.
+- The card measures and the repo judges. `runBoard` runs on the machine holding the card, after synthesis, with privileges the build does not have, and returns a `BoardResult` and no verdict. Every hypothesis is a claim over one `Archive` and is reached by `evaluate` back here, which is what keeps one set of tolerances over a run even when the archive travelled with an older copy of them.
 - A hypothesis that has not got its evidence is withdrawn, not refuted, and the two ways of having none read differently: `missing` reports what no leg *declared* — a card that has not run — while a set that was declared and will not read is reported by the reader that could not read it, naming what went wrong.
 
 ## Type Specification
@@ -244,8 +245,13 @@ stageHarness :: Archive -> Board -> IO [RelPath]
 pack         :: Archive -> FilePath -> [RelPath] -> IO ZipOnDisk
 unpack       :: ZipOnDisk -> FilePath -> IO Archive
 
---- The card measures and does not judge.
-runPackage   :: Archive -> HostConfig -> BatchSize -> Maybe BoardBackend -> IO BoardResult
+--- The board leg. The card measures and does not judge. `boardRun` never
+--- mutates its input: it unpacks, measures, declares what it measured in a
+--- fragment of its own, and packs everything but `deployment/` beside it. A
+--- zip whose deployment has already been pruned is refused by that
+--- declaration, before anything is written.
+boardRun     :: ZipOnDisk -> HostConfig -> Maybe BatchSize -> IO ZipOnDisk
+runBoard     :: Archive -> HostConfig -> BatchSize -> Maybe BoardBackend -> IO BoardResult
 ```
 
 ### Where the Python deviates, and why
@@ -279,7 +285,7 @@ runPackage   :: Archive -> HostConfig -> BatchSize -> Maybe BoardBackend -> IO B
   which records whether the design reaches off-chip. Both are facts about the
   build the hypotheses need and neither is a deviation a spec may state, so they
   are merged in at `_make_cfg` rather than being offered as knobs.
-- `runPackage` takes the *extracted* archive, not the zip. The board runtime is
+- `runBoard` takes the *extracted* archive, not the zip. The board runtime is
   a C extension and `zipimport` will not load one out of an archive, so
   `__main__.py` unpacks before it calls. Its `backend` argument is the seam a
   machine with no card drives it through, and the real path takes it too: a

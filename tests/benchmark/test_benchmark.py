@@ -12,6 +12,7 @@ still reports a verdict on all the others.
 
 import pytest
 
+import hashlib
 import importlib
 import json
 import numpy as np
@@ -39,17 +40,20 @@ from lib.archive import (
     parse_key,
     present,
     read_facts,
+    read_manifest,
     resolve,
     verification_output,
     write_facts,
     write_manifest,
 )
 from lib.archive import analytic as analytic_of
+from lib.archive import board as board_of
 from lib.archive import facts as facts_of
 from lib.archive import hardware as hardware_of
 from lib.archive import report as report_of
 from lib.archive import simulation as simulation_of
-from lib.board import BACKENDS, Deployment, V80Host, backend_for
+from lib.board import BACKENDS, Deployment, PynqHost, V80Host, backend_for
+from lib.board_main import OWED, board_run, run_path
 from lib.pack import PRUNED, pack, stage_harness, unpack
 from lib.judge import evaluate, judge
 from lib.config import CPPSIM, RTLSIM, Config, Device, N_INPUTS
@@ -877,7 +881,7 @@ def test_a_board_with_no_backend_is_not_packaged():
 
 
 def test_every_backend_module_is_there():
-    """``run_package`` imports the backend by name on the card, not here."""
+    """``run_board`` imports the backend by name on the card, not here."""
     suite = os.path.dirname(os.path.abspath(__file__))
     for module in BACKENDS.values():
         assert os.path.isfile(os.path.join(suite, *module.split(".")) + ".py")
@@ -1023,6 +1027,145 @@ def test_an_archive_with_no_backend_is_not_packed(tmp_path):
     root = ingest(_spec("Pynq-Z1"), _build_tree(tmp_path / "build", "V80"), str(tmp_path / "a"))
     with pytest.raises(ValueError):
         stage_harness(root, "Pynq-Z1")
+
+
+# --- the board leg: zip -> zip ---------------------------------------------
+
+
+def _card(cycles=Cycles(600, 120, 160), frames=None):
+    """A card, as the one thing anything on the far side calls it for.
+
+    The ``backend`` seam the real path takes too: a module with an ``execute``,
+    named lazily so the build steps -- which import FINN -- never travel.
+    """
+    outputs = _frames(count=N_INPUTS) if frames is None else frames
+    return SimpleNamespace(
+        execute=lambda deployment, host, batch: BoardResult(cycles=cycles, outputs=outputs)
+    )
+
+
+def _on_the_card(tmp_path, board="VCK190", backend=None, **kwargs) -> tuple[str, str]:
+    """A built archive carried to a card and run. The two zips, in order."""
+    root = ingest(_spec(board), _build_tree(tmp_path / "build", board), str(tmp_path / "a"))
+    stage_harness(root, board)
+    package = pack(root, str(tmp_path / "model.zip"))
+    out = board_run(
+        package,
+        PynqHost(),
+        backend=_card() if backend is None else backend,
+        work=str(tmp_path / "card"),
+        **kwargs,
+    )
+    return package, out
+
+
+def _digest(path: str) -> str:
+    with open(path, "rb") as source:
+        return hashlib.sha256(source.read()).hexdigest()
+
+
+def test_the_card_packs_its_answer_beside_what_it_was_given(tmp_path):
+    """``board_run :: ZipOnDisk -> ZipOnDisk``, and the input is read-only.
+
+    A leg that wrote back into what it was given would leave no way to tell a
+    second run from a different build, and the build host's evidence is what
+    every verdict has to stay re-derivable from.
+    """
+    package, out = _on_the_card(tmp_path)
+    assert out == run_path(package) == str(tmp_path / "model_run.zip")
+    assert os.path.isfile(out)
+
+    before = _digest(package)
+    again = board_run(package, PynqHost(), backend=_card(), work=str(tmp_path / "twice"))
+    assert again == out and _digest(package) == before
+
+
+def test_what_the_card_sends_home_is_the_measurement_and_not_the_bitstream(tmp_path):
+    """Everything but ``deployment/``: it was sent to program the card once."""
+    _, out = _on_the_card(tmp_path)
+    with zipfile.ZipFile(out) as returned:
+        names = set(returned.namelist())
+
+    assert not any(name.startswith("deployment/") for name in names)
+    assert {"board/cycles.json", "board/outputs.npz", "board/run.json"} <= names
+    # the evidence it was judged from comes home with it
+    assert {"facts.json", "evidence/rtlsim_performance.json"} <= names
+    assert {"manifest.build.json", "manifest.board.json"} <= names
+
+
+def test_the_card_declares_what_it_measured_and_nothing_else(tmp_path):
+    """One fragment per leg: the card writes its own and never edits the build's."""
+    _, out = _on_the_card(tmp_path)
+    card = open_archive(unpack(out, str(tmp_path / "home")))
+
+    assert set(card.fragments["board"]) == set(OWED)
+    assert not set(card.fragments["board"]) & set(card.fragments["build"])
+    assert isinstance(board_of(card), Produced)
+    assert expect(board_of(card)).cycles == Cycles(600, 120, 160)
+    assert present(card) == set(ResultSet)
+
+
+def test_the_card_measures_the_batch_the_simulation_used(tmp_path):
+    """Read off ``facts.json``, not counted off a directory.
+
+    The hypothesis holds the card's per-frame cycles to a simulation of exactly
+    those frames, so the default is the one number both legs were given rather
+    than one this leg reconstructs.
+    """
+    seen = []
+    backend = SimpleNamespace(
+        execute=lambda deployment, host, batch: seen.append(batch)
+        or BoardResult(cycles=Cycles(1, 1, 1), outputs=_frames(count=N_INPUTS))
+    )
+    _on_the_card(tmp_path, backend=backend)
+    assert seen == [N_INPUTS]
+
+    seen.clear()
+    _on_the_card(tmp_path / "again", backend=backend, batch_size=7)
+    assert seen == [7]
+
+
+def test_a_card_that_returned_nothing_says_so_by_name(tmp_path):
+    """A failure on the card is a fact about the archive, not an absence.
+
+    "Nobody owed this" and "this was owed and did not appear" must not read the
+    same, so the leg declares all three of its artifacts ``Failed`` and the
+    judge withdraws the board hypotheses rather than never hearing of them.
+    """
+    def broken(deployment, host, batch):
+        raise RuntimeError("no device at e2")
+
+    _, out = _on_the_card(tmp_path, backend=SimpleNamespace(execute=broken))
+    card = open_archive(unpack(out, str(tmp_path / "home")))
+
+    assert set(card.fragments["board"]) == set(OWED)
+    withdrawn = board_of(card)
+    assert isinstance(withdrawn, Failed) and "no device at e2" in withdrawn.reason
+    # and the three sets the build produced are untouched by it
+    assert present(card) == set(ResultSet) - {ResultSet.BOARD}
+
+
+def test_an_archive_that_has_already_been_round_the_card_refuses(tmp_path):
+    """Explaining itself, rather than a ``FileNotFoundError`` on a bitstream."""
+    _, out = _on_the_card(tmp_path)
+    with pytest.raises(ValueError) as refused:
+        board_run(out, PynqHost(), backend=_card(), work=str(tmp_path / "twice"))
+
+    assert PRUNED in str(refused.value)
+    # nothing written: the measurement it already holds is not overwritten
+    assert not os.path.exists(run_path(out))
+
+
+def test_the_card_leaves_the_builds_own_declaration_alone(tmp_path):
+    """The build fragment comes home as it went out, bar the pruning it was told."""
+    package, out = _on_the_card(tmp_path)
+    with zipfile.ZipFile(package) as sent, zipfile.ZipFile(out) as returned:
+        before = json.loads(sent.read("manifest.build.json"))
+        after = json.loads(returned.read("manifest.build.json"))
+
+    moved = {key for key in before if before[key] != after[key]}
+    assert moved and all(key.startswith("deployment") for key in moved)
+    assert all(after[key] == {"failed": PRUNED} for key in moved)
 
 
 @pytest.mark.parametrize(

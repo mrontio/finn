@@ -15,11 +15,9 @@ frames exactly, and a float that round-trips through decimal text is not the
 float that was written.
 """
 
-import json
 import numpy as np
-import os
 import re
-from dataclasses import asdict, astuple, dataclass
+from dataclasses import astuple, dataclass
 from enum import Enum
 from typing import Generic, Sequence, TypeVar
 
@@ -443,9 +441,10 @@ def max_relative_drift(left: Outputs, right: Outputs) -> float | None:
 
 
 # --- crossing to the board -------------------------------------------------
-
-#: What :func:`dump_results` writes and :func:`load_results` expects.
-RESULTS_DIR = "results"
+#
+# The frames, and nothing else. The three result sets used to travel to the
+# card as a directory of their own so it could judge itself; they travel as
+# the archive now, and the card does not judge.
 
 
 def dump_outputs(path: str, outputs: Outputs) -> None:
@@ -461,55 +460,3 @@ def load_outputs(path: str) -> Outputs:
     """
     with np.load(path) as archive:
         return tuple(archive["arr_%d" % frame] for frame in range(len(archive.files)))
-
-
-def dump_results(
-    directory: str,
-    analytic: AnalyticResult,
-    simulation: SimulationResult,
-    hardware: HardwareResult,
-) -> None:
-    """Write the three results the board is to judge itself against.
-
-    ``Utilisation.ff`` is ``None`` on every analytic result there has ever been,
-    so it travels as JSON ``null`` and comes back as ``None``.
-    """
-    os.makedirs(directory, exist_ok=True)
-    for name, result in (("analytic", analytic), ("simulation", simulation)):
-        scalars = {k: v for k, v in asdict(result).items() if k != "outputs"}
-        with open(os.path.join(directory, "%s.json" % name), "w") as out:
-            json.dump(scalars, out, indent=2)
-        dump_outputs(os.path.join(directory, "%s.npz" % name), result.outputs)
-    with open(os.path.join(directory, "hardware.json"), "w") as out:
-        json.dump(asdict(hardware), out, indent=2)
-
-
-def load_results(
-    directory: str,
-) -> tuple[AnalyticResult, SimulationResult, HardwareResult]:
-    """Read back what :func:`dump_results` wrote, on a machine without FINN."""
-
-    def scalars(name: str) -> dict:
-        with open(os.path.join(directory, "%s.json" % name)) as source:
-            return json.load(source)
-
-    analytic = scalars("analytic")
-    simulation = scalars("simulation")
-    hardware = scalars("hardware")
-    return (
-        AnalyticResult(
-            cycles=Cycles(**analytic["cycles"]),
-            utilisation=Utilisation(**analytic["utilisation"]),
-            outputs=load_outputs(os.path.join(directory, "analytic.npz")),
-        ),
-        SimulationResult(
-            cycles=Cycles(**simulation["cycles"]),
-            outputs=load_outputs(os.path.join(directory, "simulation.npz")),
-        ),
-        HardwareResult(
-            utilisation=Utilisation(**hardware["utilisation"]),
-            achieved_clock_mhz=hardware["achieved_clock_mhz"],
-            wns_ns=hardware["wns_ns"],
-            external_memory=hardware["external_memory"],
-        ),
-    )

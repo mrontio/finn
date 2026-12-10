@@ -115,6 +115,11 @@ def pack(root: str, out: str, exclude: tuple[str, ...] = ()) -> str:
                 if child not in NOT_PACKAGED
                 and not _under("/".join(filter(None, (where, child))), excluded)
             ]
+            if where and not files and not children:
+                # An empty directory is still something a leg declared and
+                # something `resolve` stats. A zip holds no directories unless
+                # it is told to, which would quietly turn one into an absence.
+                package.writestr(where + "/", b"")
             for name in sorted(files):
                 arcname = "/".join(filter(None, (where, name)))
                 if _under(arcname, excluded):

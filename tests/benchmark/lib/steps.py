@@ -172,7 +172,7 @@ def _record_external_memory(model: ModelWrapper, cfg: DataflowBuildConfig) -> Mo
 
     Recorded here rather than compared here: the claim it bears on is
     :class:`~lib.report.SimulationPredictsBoard`, which is decided on the card
-    out of :func:`lib.report.load_results`, hours and one machine away.
+    out of the archive it travelled in, hours and one machine away.
     """
     external = [
         node.name
