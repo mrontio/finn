@@ -72,8 +72,9 @@ data StepInjection = StepInjection
 -- work. Resolution is the union of the manifest fragments: a key in no
 -- fragment, an entry declared Failed, a declared file that is absent and two
 -- fragments claiming one artifact are four different failures, not one.
-newtype Archive = Archive FilePath
-type RelPath    = FilePath             -- from the archive root, always
+newtype Archive   = Archive   FilePath
+newtype ZipOnDisk = ZipOnDisk FilePath  -- the transport encoding of one
+type RelPath      = FilePath            -- from the archive root, always
 
 data Kind     = Facts | Report | EstimateNetworkPerformance | ... -- see lib/archive.py
 data Artifact = Artifact Kind [String] -- Kind plus what distinguishes it
@@ -168,8 +169,6 @@ data BoardBackend = BoardBackend
                     , shellBuild   :: StitchedIPDir -> IO Manifest
                     , executeShell :: Deployment -> HostConfig -> BatchSize -> IO BoardResult
                     }
-newtype BoardPackage = BoardPackage FilePath
-
 backendFor :: String -> Maybe BoardBackend
 
 -- Output Specification
@@ -236,11 +235,17 @@ evaluate     :: Hypothesis -> Archive -> Stage Outcome
 verdicts     :: Archive -> [Verdict Hypothesis]
 judge        :: Archive -> IO FilePath            -- writes and declares report.json
 
---- The zip: what the build sends, and what the card does with it. The card
---- measures and does not judge.
-packageBoard :: Deployment -> AnalyticResult -> SimulationResult -> HardwareResult
-             -> IO BoardPackage
-runPackage   :: BoardPackage -> HostConfig -> BatchSize -> IO BoardResult
+--- The zip: a zip is the transport encoding of an archive directory and
+--- nothing more. What the card runs is staged *into* the directory first, so
+--- the two hold the same thing; a subtree `pack` leaves out has its manifest
+--- entries rewritten to Failed inside the zip, and never on the disk it was
+--- read from.
+stageHarness :: Archive -> Board -> IO [RelPath]
+pack         :: Archive -> FilePath -> [RelPath] -> IO ZipOnDisk
+unpack       :: ZipOnDisk -> FilePath -> IO Archive
+
+--- The card measures and does not judge.
+runPackage   :: Archive -> HostConfig -> BatchSize -> Maybe BoardBackend -> IO BoardResult
 ```
 
 ### Where the Python deviates, and why
@@ -265,7 +270,7 @@ runPackage   :: BoardPackage -> HostConfig -> BatchSize -> IO BoardResult
 - `DeploymentContents` is a per-board map from artifact to path
   (`lib/result.py: DEPLOYMENT`) checked against the one directory, not a sum
   type that is constructed. `host_for` reads the board out of
-  `package.json` and picks the `HostConfig` constructor, so the operator does
+  `facts.json` and picks the `HostConfig` constructor, so the operator does
   not have to.
 - `StepInjection` is not quite all of what runs. The harness appends two steps
   of its own to whatever a spec asked for (`lib/steps.py`): `REFERENCE` before
@@ -274,6 +279,8 @@ runPackage   :: BoardPackage -> HostConfig -> BatchSize -> IO BoardResult
   which records whether the design reaches off-chip. Both are facts about the
   build the hypotheses need and neither is a deviation a spec may state, so they
   are merged in at `_make_cfg` rather than being offered as knobs.
-- `runPackage` takes the *extracted* package, not the `BoardPackage` itself. The
-  board runtime is a C extension and `zipimport` will not load one out of an
-  archive, so `__main__.py` unpacks before it calls.
+- `runPackage` takes the *extracted* archive, not the zip. The board runtime is
+  a C extension and `zipimport` will not load one out of an archive, so
+  `__main__.py` unpacks before it calls. Its `backend` argument is the seam a
+  machine with no card drives it through, and the real path takes it too: a
+  card is not a mode, it is the default argument.

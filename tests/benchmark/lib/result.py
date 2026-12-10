@@ -31,6 +31,8 @@ from finn.builder.build_dataflow_config import VerificationStepType
 
 from .archive import (
     CONTENTS,
+    DEPLOYMENT_DIR,
+    EVIDENCE_DIR,
     FACTS_PATH,
     Artifact,
     Facts,
@@ -128,10 +130,8 @@ SOURCES: dict[Artifact, str] = {
     Artifact(Kind.REFERENCE_OUTPUT): "expected_output.npy",
 }
 
-#: Where each one lands inside the archive. FINN's own names are kept: these
-#: are its reports, and renaming them would make the archive a thing you need
-#: this suite to read.
-EVIDENCE_DIR = "evidence"
+# FINN's own names are kept inside ``evidence/``: these are its reports, and
+# renaming them would make the archive a thing you need this suite to read.
 
 #: ``verify_<step>_<frame>[_SUCCESS|_FAIL].npy``. The verify steps run inside
 #: ``build_dataflow`` and name their output after a comparison against the
@@ -247,8 +247,6 @@ DEPLOYMENT: dict[str, dict[Artifact, str]] = {
 #: The same table read as a list of paths, which is all a check for a
 #: half-finished shell build needs.
 DEPLOYMENT_CONTENTS = {board: tuple(parts.values()) for board, parts in DEPLOYMENT.items()}
-
-DEPLOYMENT_DIR = "deployment"
 
 
 def _deployment(output_dir: str, board: str) -> str:

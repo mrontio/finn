@@ -6,7 +6,9 @@
 A model directory contributes a :class:`BenchmarkSpec` and nothing else. This
 module turns one into a ``DataflowBuildConfig``, runs the build, and hands the
 output directory to :func:`lib.result.ingest`, which reads it into the archive
-the other two legs go on to write into.
+the other two legs go on to write into. For a board whose shell flow is its
+own, the archive is then zipped -- as it stands, with no staging of its own --
+into something the card can be handed.
 
 The verdicts are not reached here, and neither are they returned. Every
 hypothesis is a claim about an archive holding all four result sets and this
@@ -32,6 +34,8 @@ from lib.config import (
     NodeRef,
     VerificationInput,
 )
+from lib.board import backend_for
+from lib.pack import pack, stage_harness
 from lib.result import ingest
 from lib.steps import (
     StepInjection,
@@ -131,4 +135,9 @@ def benchmark(spec: BenchmarkSpec, archives: str, force: bool = False) -> str:
     verify_npy = _write_verification(spec.config.verification, output_dir)
 
     returncode = build.build_dataflow_cfg(model_file, _make_cfg(spec, output_dir, verify_npy))
-    return ingest(spec, output_dir, archives, returncode, force)
+    root = ingest(spec, output_dir, archives, returncode, force)
+
+    if backend_for(spec.config.device.board) is not None:
+        stage_harness(root, spec.config.device.board)
+        pack(root, os.path.join(archives, "%s.zip" % spec.name))
+    return root

@@ -131,7 +131,7 @@ def verification_output(step: str, frame: int) -> Artifact:
 #: of what it owed and could not write.
 Manifest = dict[Artifact, Stage[RelPath]]
 
-_FRAGMENT = re.compile(r"manifest\.([a-z]+)\.json")
+FRAGMENT = re.compile(r"manifest\.([a-z]+)\.json")
 
 
 def fragment_name(leg: str) -> str:
@@ -148,6 +148,16 @@ def _stage(entry: Mapping) -> Stage[RelPath]:
     return Failed(entry["failed"]) if "failed" in entry else Produced(entry["produced"])
 
 
+def dump_manifest(manifest: Manifest) -> dict:
+    """One leg's declaration as the JSON object a fragment file holds.
+
+    Apart from :func:`write_manifest` because :func:`lib.pack.pack` writes a
+    fragment it has rewritten straight into a zip, without that rewrite ever
+    landing on the disk it was read from.
+    """
+    return {key(artifact): _entry(stage) for artifact, stage in manifest.items()}
+
+
 def write_manifest(root: str, leg: str, manifest: Manifest) -> str:
     """``root/manifest.<leg>.json``, written whole or not at all.
 
@@ -156,7 +166,7 @@ def write_manifest(root: str, leg: str, manifest: Manifest) -> str:
     one thing a manifest exists to rule out.
     """
     path = os.path.join(root, fragment_name(leg))
-    payload = {key(artifact): _entry(stage) for artifact, stage in manifest.items()}
+    payload = dump_manifest(manifest)
     temporary = path + ".tmp"
     with open(temporary, "w") as out:
         json.dump(payload, out, indent=2, sort_keys=True)
@@ -192,7 +202,7 @@ def open_archive(root: str) -> Archive:
         raise FileNotFoundError("%s is not an archive directory" % root)
     fragments = {}
     for entry in sorted(os.listdir(root)):
-        found = _FRAGMENT.fullmatch(entry)
+        found = FRAGMENT.fullmatch(entry)
         if found:
             fragments[found.group(1)] = read_manifest(os.path.join(root, entry))
     return Archive(root, fragments)
@@ -236,6 +246,12 @@ def resolve(archive: Archive, artifact: Artifact) -> Stage[str]:
 SCHEMA = 1
 
 FACTS_PATH = "facts.json"
+
+#: Where the copied FINN reports and the card's programming files live inside
+#: the archive. Here rather than in :mod:`lib.result`, which imports FINN: the
+#: card reads the second of these and has none.
+EVIDENCE_DIR = "evidence"
+DEPLOYMENT_DIR = "deployment"
 
 
 @dataclass(frozen=True)

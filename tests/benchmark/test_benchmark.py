@@ -49,7 +49,8 @@ from lib.archive import facts as facts_of
 from lib.archive import hardware as hardware_of
 from lib.archive import report as report_of
 from lib.archive import simulation as simulation_of
-from lib.board import BACKENDS, Deployment, V80Host, backend_for, package_board
+from lib.board import BACKENDS, Deployment, V80Host, backend_for
+from lib.pack import PRUNED, pack, stage_harness, unpack
 from lib.judge import evaluate, judge
 from lib.config import CPPSIM, RTLSIM, Config, Device, N_INPUTS
 from lib.report import (
@@ -81,8 +82,6 @@ from lib.report import (
     Utilisation,
     counted_cycles,
     differing_frames,
-    dump_results,
-    load_results,
     max_relative_drift,
     name,
     ram_kib,
@@ -442,37 +441,6 @@ def _archive(tmp_path, *, facts=None, board=None, **results) -> Archive:
         measured = BoardResult(Cycles(200, 100, 100), _frames()) if board is True else board
         write_manifest(root, "board", dump_board(root, measured, {"batch": 2}))
     return open_archive(root)
-
-
-def test_results_cross_to_the_board_unchanged(tmp_path):
-    """The card must compare the frames the build host had, bit for bit.
-
-    :class:`BoardSemanticConservation` is an exact comparison, so a frame that
-    changed dtype or order in transit would refute a design that was right.
-    ``ff`` is ``None`` on every analytic result there is, and has to survive as
-    ``None`` rather than become a zero; ``external_memory`` decides on the card
-    whether the throughput claim is made at all, so it has to cross too.
-    """
-    directory = str(tmp_path / "results")
-    frames = tuple(np.arange(3, dtype=np.int8) + frame for frame in range(12))
-    analytic, simulation, hardware = (
-        AnalyticResult(Cycles(300, 100, 7), Utilisation(1, None, 2, 3, 4), frames),
-        _simulation_result(outputs=frames),
-        _hardware_result(external_memory=True),
-    )
-    dump_results(directory, analytic, simulation, hardware)
-    read_analytic, read_simulation, read_hardware = load_results(directory)
-
-    assert read_analytic.cycles == analytic.cycles
-    assert read_analytic.utilisation == analytic.utilisation
-    assert read_analytic.utilisation.ff is None
-    assert read_simulation.cycles == simulation.cycles
-    assert read_hardware == hardware
-    # a float that round-tripped through decimal text would not compare equal
-    assert differing_frames(read_analytic.outputs, frames) == []
-    assert read_analytic.outputs[0].dtype == np.int8
-    # arr_10 sorts before arr_2 as text; frame 10 is still the eleventh frame
-    assert np.array_equal(read_simulation.outputs[10], frames[10])
 
 
 def test_a_hypothesis_over_a_missing_result_has_no_verdict(tmp_path):
@@ -952,60 +920,109 @@ def _kv260_deployment_tree(root) -> Deployment:
     )
 
 
-def test_the_package_holds_everything_the_card_needs(tmp_path):
-    """The card has no FINN, no build directory and no copy of this suite."""
-    package = package_board(
-        _deployment_tree(tmp_path), _analytic_result(), _simulation_result(), _hardware_result()
-    )
-    with zipfile.ZipFile(package.path) as archive:
-        names = set(archive.namelist())
+def _packed(tmp_path, board: str, exclude: tuple[str, ...] = ()) -> tuple[str, set[str]]:
+    """An ingested archive, staged and zipped; the zip's path and its names."""
+    root = ingest(_spec(board), _build_tree(tmp_path / "build", board), str(tmp_path / "a"))
+    stage_harness(root, board)
+    out = pack(root, str(tmp_path / "model.zip"), exclude)
+    with zipfile.ZipFile(out) as package:
+        return out, set(package.namelist())
 
-    assert {"__main__.py", "package.json", "lib/report.py", "lib/board.py"} <= names
+
+def test_the_archive_holds_everything_the_card_needs(tmp_path):
+    """The card has no FINN, no build directory and no copy of this suite."""
+    _, names = _packed(tmp_path, "V80")
+
+    assert {"__main__.py", "facts.json", "manifest.build.json"} <= names
+    assert {"lib/report.py", "lib/archive.py", "lib/board.py", "lib/pack.py"} <= names
     assert "boards/v80/execute.py" in names
-    assert {"results/analytic.json", "results/analytic.npz", "results/hardware.json"} <= names
+    assert {"analytic/cycles.json", "simulation/outputs.npz", "hardware/utilisation.json"} <= names
     assert "deployment/bitstreams/design_top.pdi" in names
+    # the FINN-free claim, asserted rather than implied: these import FINN and
+    # the machine holding the card has none
+    assert not {"lib/result.py", "lib/config.py", "lib/steps.py"} & names
     # build-machine diagnostics are megabytes and nothing on the card reads them
     assert not any(name.startswith("deployment/logs/") for name in names)
-    # the staging directory is not left behind in the deployment it was zipped from
-    assert not os.path.exists(os.path.join(str(tmp_path / "deployment"), "results"))
 
 
-def test_the_vck190_package_carries_its_own_backend(tmp_path):
+def test_the_vck190_archive_carries_its_own_backend(tmp_path):
     """A different card, a different runtime: PYNQ reads the overlay off the handoff."""
-    package = package_board(
-        _vck190_deployment_tree(tmp_path),
-        _analytic_result(),
-        _simulation_result(),
-        _hardware_result(),
-    )
-    with zipfile.ZipFile(package.path) as archive:
-        names = set(archive.namelist())
+    _, names = _packed(tmp_path, "VCK190")
 
     assert "boards/vck190/execute.py" in names
     assert "boards/v80/execute.py" not in names
+    # the shell build imports FINN and has already run; only the runtime travels
+    assert "boards/vck190/build.py" not in names
     assert {
         "deployment/bitstreams/finn-accel.pdi",
         "deployment/bitstreams/finn-accel.hwh",
     } <= names
 
 
-def test_the_kv260_package_carries_its_own_backend(tmp_path):
+def test_the_kv260_archive_carries_its_own_backend(tmp_path):
     """The same PYNQ runtime as the VCK190, over a bitstream rather than a PDI."""
-    package = package_board(
-        _kv260_deployment_tree(tmp_path),
-        _analytic_result(),
-        _simulation_result(),
-        _hardware_result(),
-    )
-    with zipfile.ZipFile(package.path) as archive:
-        names = set(archive.namelist())
+    _, names = _packed(tmp_path, "KV260_SOM")
 
     assert "boards/kv260/execute.py" in names
     assert "boards/vck190/execute.py" not in names
+    assert "boards/kv260/build.py" not in names
     assert {
         "deployment/bitstreams/finn-accel.bit",
         "deployment/bitstreams/finn-accel.hwh",
     } <= names
+
+
+def test_the_archive_round_trips_unchanged(tmp_path):
+    """A zip is the transport encoding of a directory, and nothing more.
+
+    Every result set has to read the same on the far side: the card compares
+    frames bit for bit, ``ff`` is ``None`` on every analytic result there is
+    and has to survive as ``None`` rather than become a zero, and
+    ``external_memory`` decides on the card whether a claim is made at all.
+    """
+    out, _ = _packed(tmp_path, "VCK190")
+    there = open_archive(unpack(out, str(tmp_path / "card")))
+    here = open_archive(str(tmp_path / "a" / "model"))
+
+    assert present(there) == present(here)
+    assert expect(facts_of(there)) == expect(facts_of(here))
+    assert expect(analytic_of(there)).utilisation.ff is None
+    assert expect(hardware_of(there)) == expect(hardware_of(here))
+    for read in (analytic_of, simulation_of):
+        # field by field: a tuple of arrays has no truth value to compare on
+        assert expect(read(there)).cycles == expect(read(here)).cycles
+        assert differing_frames(expect(read(there)).outputs, expect(read(here)).outputs) == []
+    # a frame that round-tripped through decimal text would not compare equal
+    frames = expect(analytic_of(there)).outputs
+    assert differing_frames(frames, _frames(count=N_INPUTS)) == []
+    assert frames[0].dtype == np.int8
+
+
+def test_what_was_left_out_of_a_package_says_so(tmp_path):
+    """A pruned subtree is declared, not silently absent.
+
+    The card is sent the deployment and returns everything but it, so a second
+    run against what came back has no bitstream to program. It should be told
+    that, rather than discover it as a ``FileNotFoundError`` three imports in.
+    """
+    out, names = _packed(tmp_path, "VCK190", exclude=("deployment",))
+    assert not any(name.startswith("deployment/") for name in names)
+
+    there = open_archive(unpack(out, str(tmp_path / "card")))
+    pruned = resolve(there, Artifact(Kind.DEPLOYMENT_BITSTREAM))
+    assert isinstance(pruned, Failed) and PRUNED in pruned.reason
+    # and the archive it was packed from still has every byte of it
+    here = open_archive(str(tmp_path / "a" / "model"))
+    assert isinstance(resolve(here, Artifact(Kind.DEPLOYMENT_BITSTREAM)), Produced)
+    # pruning the deployment costs none of the evidence a verdict is reached on
+    assert present(there) == present(here)
+
+
+def test_an_archive_with_no_backend_is_not_packed(tmp_path):
+    """Nothing to send: FINN's own shell flow is the whole story for these."""
+    root = ingest(_spec("Pynq-Z1"), _build_tree(tmp_path / "build", "V80"), str(tmp_path / "a"))
+    with pytest.raises(ValueError):
+        stage_harness(root, "Pynq-Z1")
 
 
 @pytest.mark.parametrize(

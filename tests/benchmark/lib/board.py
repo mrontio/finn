@@ -1,13 +1,12 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""The zip: what the build sends, and what the card does with it.
+"""What the card is, and how the machine holding it is told which one.
 
-``benchmark`` ends at a :class:`BoardPackage`. The machine holding the card has
-no FINN, no build directory and no copy of this suite, so everything the card
-needs travels inside the archive: the bitstream, the runtime that executes it,
-the frames to push through it, and the three results in ``results/`` that say
-what it should have done.
+The zip itself is :mod:`lib.pack`'s business -- a zip is the transport encoding
+of an archive directory and nothing more. What is left here is the half that is
+about the *card*: which backend drives it, and what that backend has to be told
+about how it is attached.
 
 The card measures and does not judge: :func:`run_package` returns a
 :class:`~lib.report.BoardResult` and nothing more, because every hypothesis is
@@ -18,21 +17,11 @@ Like :mod:`lib.report`, and for the same reason, nothing here imports FINN.
 """
 
 import importlib
-import json
 import os
-import shutil
-import zipfile
 from dataclasses import dataclass
 
-from .report import (
-    RESULTS_DIR,
-    AnalyticResult,
-    BoardResult,
-    HardwareResult,
-    SimulationResult,
-    dump_results,
-    load_results,
-)
+from .archive import DEPLOYMENT_DIR, FACTS_PATH, read_facts
+from .report import BoardResult
 
 # --- the two machines ------------------------------------------------------
 
@@ -79,11 +68,6 @@ HostConfig = V80Host | PynqHost
 BatchSize = int
 
 
-@dataclass(frozen=True)
-class BoardPackage:
-    path: str
-
-
 #: The boards whose shell flow is their own, and the module that drives each
 #: one's card.
 #: A module rather than a record of functions: ``execute`` is the only member
@@ -101,118 +85,45 @@ def backend_for(board: str) -> str | None:
     return BACKENDS.get(board)
 
 
-# --- what the build sends --------------------------------------------------
-
-#: Staged into the archive beside the deployment, so the card can read a result
-#: and reach a verdict without this suite being installed.
-HARNESS = (
-    os.path.join("lib", "__init__.py"),
-    os.path.join("lib", "report.py"),
-    os.path.join("lib", "board.py"),
-)
-
-#: Build-machine diagnostics. Nothing on the card reads them and they are
-#: megabytes of Vivado reports; no dead bytes, for the same reason as no dead
-#: code.
-NOT_PACKAGED = ("logs", "reports")
-
-_SUITE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def _stage_tree(archive: zipfile.ZipFile, source: str, prefix: str) -> None:
-    for root, directories, files in os.walk(source):
-        directories.sort()
-        for name in sorted(files):
-            path = os.path.join(root, name)
-            archive.write(path, os.path.join(prefix, os.path.relpath(path, source)))
-
-
-def package_board(
-    deployment: Deployment,
-    analytic: AnalyticResult,
-    simulation: SimulationResult,
-    hardware: HardwareResult,
-) -> BoardPackage:
-    """Zip the deployment and the three results it is to be judged against.
-
-    The archive lands beside the deployment, which is under ``FINN_BUILD_DIR``
-    and will not outlive the build host's scratch -- copy it somewhere durable
-    before the directory is swept.
-    """
-    backend = backend_for(deployment.board)
-    if backend is None:
-        raise ValueError("no board backend for %s" % deployment.board)
-
-    results = os.path.join(deployment.directory, RESULTS_DIR)
-    dump_results(results, analytic, simulation, hardware)
-
-    path = os.path.join(os.path.dirname(deployment.directory), "%s.zip" % deployment.name)
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.write(os.path.join(_SUITE, "lib", "board_main.py"), "__main__.py")
-        for part in HARNESS:
-            archive.write(os.path.join(_SUITE, part), part)
-        archive.write(
-            os.path.join(_SUITE, *backend.split(".")) + ".py",
-            os.path.join(*backend.split(".")) + ".py",
-        )
-        archive.writestr(
-            "package.json",
-            json.dumps(
-                {
-                    "name": deployment.name,
-                    "board": deployment.board,
-                    "backend": backend,
-                    "clock_period_ns": deployment.clock_period_ns,
-                },
-                indent=2,
-            ),
-        )
-        _stage_tree(archive, results, RESULTS_DIR)
-        for entry in sorted(os.listdir(deployment.directory)):
-            if entry in NOT_PACKAGED or entry == RESULTS_DIR:
-                continue
-            source = os.path.join(deployment.directory, entry)
-            target = os.path.join("deployment", entry)
-            if os.path.isdir(source):
-                _stage_tree(archive, source, target)
-            else:
-                archive.write(source, target)
-    shutil.rmtree(results)
-    return BoardPackage(path)
-
-
 # --- what the card does with it --------------------------------------------
 
 
-def package_json(root: str) -> dict:
-    """What :func:`package_board` wrote about the build this package came from."""
-    with open(os.path.join(root, "package.json")) as source:
-        return json.load(source)
+def _board(root: str) -> str:
+    """Which card this archive was built for, off its facts.
+
+    ``facts.json`` and not a second file written beside it: the board is one of
+    the things that is neither estimate nor measurement, and a package that
+    stated it twice could state it two ways.
+    """
+    return read_facts(os.path.join(root, FACTS_PATH)).board
 
 
 def host_for(root: str, pci_bus: str, queue_max: int) -> HostConfig:
-    """The host configuration the packaged board's backend expects.
+    """The host configuration this archive's backend expects.
 
-    Read off the package rather than asked for on the command line: whoever
+    Read off the archive rather than asked for on the command line: whoever
     carries a zip to a card should not have to know which of the two kinds of
     attachment it was built for, and the V80 arguments are meaningless to a
     VCK190, whose PYNQ runtime runs on the card's own APU.
     """
-    board = package_json(root)["board"]
-    return V80Host(pci_bus=pci_bus, queue_max=queue_max) if board == "V80" else PynqHost()
+    return V80Host(pci_bus=pci_bus, queue_max=queue_max) if _board(root) == "V80" else PynqHost()
 
 
-def run_package(root: str, host: HostConfig, batch_size: BatchSize) -> BoardResult:
-    """Run the extracted package on the card and return what it measured.
+def run_package(
+    root: str, host: HostConfig, batch_size: BatchSize, backend=None
+) -> BoardResult:
+    """Run the extracted archive on the card and return what it measured.
 
     No verdict: every hypothesis is a claim about an archive holding all four
     result sets, and the card holds one of them. :mod:`lib.judge` reaches them
     back at the repo, which is also what keeps one set of tolerances over a run.
 
-    ``root`` is the *extracted* package, not the zip: ``v80_rt`` is a C
+    ``root`` is the *extracted* archive, not the zip: ``v80_rt`` is a C
     extension and ``zipimport`` will not load one out of an archive.
+
+    ``backend`` is the seam a machine with no card drives this through, and the
+    real path takes it too -- a card is not a mode, it is the default argument.
     """
-    package = package_json(root)
-    analytic, simulation, hardware = load_results(os.path.join(root, RESULTS_DIR))
-    backend = importlib.import_module(package["backend"])
-    return backend.execute(os.path.join(root, "deployment"), host, batch_size)
+    if backend is None:
+        backend = importlib.import_module(backend_for(_board(root)))
+    return backend.execute(os.path.join(root, DEPLOYMENT_DIR), host, batch_size)
