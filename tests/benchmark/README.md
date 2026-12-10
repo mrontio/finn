@@ -249,6 +249,27 @@ numbers that decided it as well as the sentence. Exit 1 on any refutation;
 `lib.archive.report(archive)` — so whatever parses it next needs no knowledge
 of the layout.
 
+### A worked archive
+
+`python sample.py [DEST]` writes one complete archive — all four result sets,
+both manifest fragments, `report.json` — for an imaginary model, without a
+toolchain and without a card:
+
+```
+<DEST>/sample_model/          the archive after all three legs
+<DEST>/sample_model.zip       what went to the card
+<DEST>/sample_model_run.zip   what came back, deployment/ pruned and declared
+```
+
+The FINN build directory it starts from is fabricated and the card is a stub,
+but every byte after that is written by the functions the real legs use, so the
+sample cannot drift from the schema: change `Kind` or `Facts` and it writes the
+new shape or stops working. The numbers are coherent rather than arbitrary —
+`analytic/cycles.json` says what the evidence beside it implies, because the
+real parser is what put it there — and every hypothesis is agreed except the
+one about flip-flops, which is withdrawn, because a sample where everything
+agreed would not show what a withdrawal looks like.
+
 ## Adding a model
 
 1. Put the ONNX under `models/` and wire its fetch into `download_models.sh`.
