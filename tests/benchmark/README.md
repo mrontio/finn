@@ -19,6 +19,20 @@ These are **slow, hardware-toolchain tests** (they invoke Vivado/Vitis), marked
 The whole interface — input, output and result atoms — is stated as Haskell
 types in `CLAUDE.md`, in about forty lines. Read that first.
 
+
+## Usage
+
+``` bash
+# On Build machine. Produces archives/<model>/<sha>/<model>.zip
+python bench.py build <model> --archives archives
+
+# On FPGA Board. Produces <model>_run.zip beside its input
+python <model>.zip --pci-bus e2 # PCI Bus of V80, ignored if PYNQ
+
+# To plot
+python plot_hypotheses.py history/ --model <model> --out plots/
+```
+
 ## Layout
 
 ```
