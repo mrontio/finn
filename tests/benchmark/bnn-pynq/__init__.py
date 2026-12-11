@@ -5,7 +5,7 @@
 
 ``tfc`` and ``lfc`` are MNIST MLPs and ``cnv`` is the CIFAR-10 convnet, each at
 one or two of w1a1/w1a2/w2a2. Every one of them builds on the baseline
-``AUP-ZU3_8GB``; ``cnv`` additionally builds on ``KV260_SOM`` and ``U55C``,
+``AUP-ZU3_8GB``; ``cnv`` additionally builds on ``KV260_SOM`` and ``VCK190``,
 which is where the other two shell flows get exercised.
 """
 
@@ -109,7 +109,7 @@ def _spec(
 #: The baseline board builds every (topology, quantisation); correctness is
 #: part-independent across the suite's UltraScale+ targets. The other two boards
 #: build one representative each, for their distinct shell flow and fabric fit:
-#: ``KV260_SOM`` the Zynq one and ``U55C`` the Alveo one.
+#: ``KV260_SOM`` the Zynq one and ``VCK190`` the Versal one.
 SPECS = [
     _spec("tfc-w1a1", MNIST, 100_000),
     _spec("tfc-w1a2", MNIST, 100_000),
@@ -126,5 +126,14 @@ SPECS = [
         Device(board="KV260_SOM", clock_period_ns=10.0),
         injection=KV260_INJECTION,
     ),
-    _spec("cnv-w2a2", CIFAR10, 500, Device(board="U55C", clock_period_ns=10.0)),
+    # 1,000 frames at 5.0 ns is the 200,000-cycle budget the baseline build
+    # folded to at 500 and 10.0 ns, so this is that same design on the Versal
+    # fabric: 25,748 LUT and 335 BRAM18 synthesised, against 899,840 LUT and
+    # 1,934 BRAM18 on the xcvc1902. The two smaller parts are out for one
+    # reason each -- ``KV260_SOM`` has only 288 BRAM18, which the 335 does not
+    # fit even allowing for the two URAM the xck26 does place (the w1a2 pair
+    # shows that trade saving 18), and ``AUP-ZU3_8GB`` takes it but is the
+    # baseline, so the spec would be a second build of ``cnv-w2a2`` under
+    # another name rather than a second board.
+    _spec("cnv-w2a2", CIFAR10, 1_000, Device(board="VCK190", clock_period_ns=5.0)),
 ]

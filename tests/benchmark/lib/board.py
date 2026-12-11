@@ -77,6 +77,7 @@ BACKENDS = {
     "V80": "boards.v80.execute",
     "VCK190": "boards.vck190.execute",
     "KV260_SOM": "boards.kv260.execute",
+    "AUP-ZU3_8GB": "boards.aup_zu3.execute",
 }
 
 

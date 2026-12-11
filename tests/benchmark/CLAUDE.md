@@ -155,10 +155,10 @@ bitfile                    :: Manifest -> Stage BitfilePath
 deployment                 :: Manifest -> Stage Deployment
 
 -- Board Specification
--- Three cards, two shapes. The V80's compiled bindings are configured by an
+-- Four cards, two shapes. The V80's compiled bindings are configured by an
 -- xfer config; a PYNQ driver reads the overlay out of the handoff beside the
--- shell bitstream -- a PDI on the VCK190, a .bit on the KV260 -- and runs on
--- the card's own APU, so there is no bus to name.
+-- shell bitstream -- a PDI on the VCK190, a .bit on the KV260 and on the
+-- AUP-ZU3 -- and runs on the card's own APU, so there is no bus to name.
 data DeploymentContents =
     V80Contents  ShellBitstream RuntimeDir XferConfig ReferenceDir
   | PynqContents ShellBitstream HwHandoff  RuntimeDir ReferenceDir
@@ -273,13 +273,13 @@ runBoard     :: Archive -> HostConfig -> BatchSize -> Maybe BoardBackend -> IO B
   there is nothing a caller can get wrong by passing the pieces apart.
 - `BoardBackend` is a module named lazily (`BACKENDS = {"V80":
   "boards.v80.execute", "VCK190": "boards.vck190.execute", "KV260_SOM":
-  "boards.kv260.execute"}`), not a record of
+  "boards.kv260.execute", "AUP-ZU3_8GB": "boards.aup_zu3.execute"}`), not a record of
   functions. A record would have to be constructed at import time, and
   `shellBuild` imports FINN — which the card does not have. `backendFor`
   returns the module path; `boardName` is its key. `shellBuild` is likewise not
   a field: it is a pair of `Step`s a spec injects after
   `Phase.GENERATE_OUTPUTS` (`boards/vck190/build.py`, `boards/kv260/build.py`,
-  `bert/custom_steps.py`),
+  `boards/aup_zu3/build.py`, `bert/custom_steps.py`),
   because the shell is built inside FINN's own pipeline and not after it.
 - `DeploymentContents` is a per-board map from artifact to path
   (`lib/result.py: DEPLOYMENT`) checked against the one directory, not a sum

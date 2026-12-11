@@ -922,6 +922,21 @@ def _kv260_deployment_tree(root) -> Deployment:
     )
 
 
+def _aup_zu3_deployment_tree(root) -> Deployment:
+    """What ``boards.aup_zu3.build`` stages: the KV260's tree, a different card.
+
+    Two Zynq UltraScale+ boards driven by the same PYNQ runtime owe the same
+    four pieces, so the trees differ only in the board the deployment names.
+    """
+    staged = _kv260_deployment_tree(root)
+    return Deployment(
+        name=staged.name,
+        board="AUP-ZU3_8GB",
+        directory=staged.directory,
+        clock_period_ns=staged.clock_period_ns,
+    )
+
+
 def _packed(tmp_path, board: str, exclude: tuple[str, ...] = ()) -> tuple[str, set[str]]:
     """An ingested archive, staged and zipped; the zip's path and its names."""
     root = ingest(_spec(board), _build_tree(tmp_path / "build", board), str(tmp_path / "a"))
@@ -968,6 +983,24 @@ def test_the_kv260_archive_carries_its_own_backend(tmp_path):
     assert "boards/kv260/execute.py" in names
     assert "boards/vck190/execute.py" not in names
     assert "boards/kv260/build.py" not in names
+    assert {
+        "deployment/bitstreams/finn-accel.bit",
+        "deployment/bitstreams/finn-accel.hwh",
+    } <= names
+
+
+def test_the_aup_zu3_archive_carries_its_own_backend(tmp_path):
+    """The same runtime as the KV260's, and still the AUP-ZU3's own copy of it.
+
+    The two Zynq boards' deployments are shaped alike, so this is the test that
+    says which backend travelled: a card is sent the runtime for the card it
+    is, and nothing resolves one board's execute module off another's name.
+    """
+    _, names = _packed(tmp_path, "AUP-ZU3_8GB")
+
+    assert "boards/aup_zu3/execute.py" in names
+    assert "boards/kv260/execute.py" not in names
+    assert "boards/aup_zu3/build.py" not in names
     assert {
         "deployment/bitstreams/finn-accel.bit",
         "deployment/bitstreams/finn-accel.hwh",
@@ -1174,18 +1207,25 @@ def test_the_card_leaves_the_builds_own_declaration_alone(tmp_path):
         (_deployment_tree, "V80"),
         (_vck190_deployment_tree, "VCK190"),
         (_kv260_deployment_tree, "KV260_SOM"),
+        (_aup_zu3_deployment_tree, "AUP-ZU3_8GB"),
     ],
 )
 def test_a_deployment_is_checked_against_its_own_board(tmp_path, tree, board):
-    """Each backend owes different pieces, so each is checked for its own.
+    """A backend's layout is checked against every layout that differs from it.
 
-    The two PYNQ boards are the near miss worth having here: their trees differ
-    only in the one artifact PYNQ opens, so a layout read off the wrong board
-    would still find a driver, a handoff and a reference directory.
+    The V80 and the VCK190 are the near misses worth having here: the VCK190's
+    tree differs from the two Zynq boards' in the one artifact PYNQ opens, so a
+    layout read off the wrong board would still find a driver, a handoff and a
+    reference directory. The two Zynq boards owe the same four pieces and are
+    not told apart by their trees -- which is a fact about the cards, and is
+    why the comparison is against the layouts that differ rather than against
+    the other boards.
     """
     tree(tmp_path)
     assert _deployment(str(tmp_path), board) == str(tmp_path / "deployment")
-    for other in set(DEPLOYMENT_CONTENTS) - {board}:
+    for other, contents in DEPLOYMENT_CONTENTS.items():
+        if contents == DEPLOYMENT_CONTENTS[board]:
+            continue
         with pytest.raises(FileNotFoundError):
             _deployment(str(tmp_path), other)
 
@@ -1268,9 +1308,11 @@ def _build_tree(root, board: str = "VCK190", omit: tuple[str, ...] = ()) -> str:
         np.stack(frames),
     )
 
-    {"VCK190": _vck190_deployment_tree, "KV260_SOM": _kv260_deployment_tree}.get(
-        board, _deployment_tree
-    )(root)
+    {
+        "VCK190": _vck190_deployment_tree,
+        "KV260_SOM": _kv260_deployment_tree,
+        "AUP-ZU3_8GB": _aup_zu3_deployment_tree,
+    }.get(board, _deployment_tree)(root)
     return str(root)
 
 

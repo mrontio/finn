@@ -241,6 +241,15 @@ DEPLOYMENT: dict[str, dict[Artifact, str]] = {
         Artifact(Kind.DEPLOYMENT_RUNTIME): "python",
         Artifact(Kind.DEPLOYMENT_REFERENCE): "reference",
     },
+    # The same four pieces as the KV260's: two Zynq UltraScale+ cards driven by
+    # the same PYNQ runtime owe the same things, and the layouts being equal is
+    # a fact about the boards rather than a table shared to save four lines.
+    "AUP-ZU3_8GB": {
+        Artifact(Kind.DEPLOYMENT_BITSTREAM): os.path.join("bitstreams", "finn-accel.bit"),
+        Artifact(Kind.DEPLOYMENT_HANDOFF): os.path.join("bitstreams", "finn-accel.hwh"),
+        Artifact(Kind.DEPLOYMENT_RUNTIME): "python",
+        Artifact(Kind.DEPLOYMENT_REFERENCE): "reference",
+    },
 }
 
 #: The same table read as a list of paths, which is all a check for a
@@ -391,9 +400,18 @@ def _deployed(output_dir: str, root: str, board: str) -> Manifest:
     Nothing at all for a board whose shell flow is FINN's own: there is no
     backend to carry and so nothing was owed, which is not the same as a piece
     being missing and must not be declared as though it were.
+
+    A board *having* a backend is the other half, and it is not the same claim:
+    it says a shell can be built for this card, not that this build asked for
+    one. ``AUP-ZU3_8GB`` is where the two come apart -- it is the baseline a
+    dozen specs build on, and only the ones injecting its shell steps stage
+    anything. So the question is whether a shell build ran, which the directory
+    it would have staged into answers: absent, nothing was owed; present and
+    short, the pieces missing from it are declared ``Failed`` by name, which is
+    what that message is for.
     """
     parts = DEPLOYMENT.get(board)
-    if parts is None:
+    if parts is None or not os.path.isdir(os.path.join(output_dir, DEPLOYMENT_DIR)):
         return {}
     declared: Manifest = {}
     for artifact, part in parts.items():
