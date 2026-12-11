@@ -624,6 +624,10 @@ class CreateStitchedIP(Transformation):
         )
         # no warnings on long module names
         tcl.append("set_msg_config -id {[BD 41-1753]} -suppress")
+        # Vitis HLS emits XPM macros for memories it cannot infer directly (a
+        # multi-port buf_r_RAM_AUTO_5R3W, say), and the OOC synth run of that IP
+        # cannot see them unless the project declares the libraries.
+        tcl.append("set_property XPM_LIBRARIES {XPM_CDC XPM_MEMORY XPM_FIFO} [current_project]")
         # add all the generated IP dirs to ip_repo_paths
         ip_dirs_str = " ".join(ip_dirs)
         tcl.append("set_property ip_repo_paths [%s] [current_project]" % ip_dirs_str)
