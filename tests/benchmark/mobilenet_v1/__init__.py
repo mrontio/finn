@@ -22,6 +22,7 @@ from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
 
 from benchmark import BenchmarkSpec
+from boards.shell import shell_steps
 
 from .custom_steps_mobilenet import step_mobilenet_streamline
 
@@ -46,8 +47,13 @@ def _spec(device: Device, target_fps: int) -> BenchmarkSpec:
         ),
         # The MobileNet streamline stands in for the whole optimise-model phase:
         # it does the stock streamlining first and then the depthwise, data
-        # layout and flatten work, and lowers the convolutions itself.
-        injection=StepInjection(instead={Phase.OPTIMIZE_MODEL: (STREAMLINE,)}),
+        # layout and flatten work, and lowers the convolutions itself. The
+        # shell after the outputs is the card's and not the network's, so which
+        # steps build it is the board's business.
+        injection=StepInjection(
+            instead={Phase.OPTIMIZE_MODEL: (STREAMLINE,)},
+            after={Phase.GENERATE_OUTPUTS: shell_steps(device.board)},
+        ),
     )
 
 

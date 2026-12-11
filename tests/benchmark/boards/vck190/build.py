@@ -3,8 +3,8 @@
 
 """Build the instrumented VCK190 overlay, and stage what the card needs.
 
-The build half of the arrow, as the V80's lives in ``bert/custom_steps.py``:
-two steps injected after ``Phase.GENERATE_OUTPUTS``, which run on the link
+The build half of the arrow, as the V80's and the two Zynq boards' are beside
+it: two steps injected after ``Phase.GENERATE_OUTPUTS``, which run on the link
 graph FINN's own ``step_synthesize_bitfile`` has already built. They re-run
 that assembly from a vendored copy of the shell template with a cycle counter
 spliced into the stream feeding the output IODMA, and stage the PDI, the

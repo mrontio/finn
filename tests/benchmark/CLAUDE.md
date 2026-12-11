@@ -277,10 +277,15 @@ runBoard     :: Archive -> HostConfig -> BatchSize -> Maybe BoardBackend -> IO B
   functions. A record would have to be constructed at import time, and
   `shellBuild` imports FINN — which the card does not have. `backendFor`
   returns the module path; `boardName` is its key. `shellBuild` is likewise not
-  a field: it is a pair of `Step`s a spec injects after
-  `Phase.GENERATE_OUTPUTS` (`boards/vck190/build.py`, `boards/kv260/build.py`,
-  `boards/aup_zu3/build.py`, `bert/custom_steps.py`),
-  because the shell is built inside FINN's own pipeline and not after it.
+  a field: it is the two or three `Step`s a spec injects after
+  `Phase.GENERATE_OUTPUTS`, because the shell is built inside FINN's own
+  pipeline and not after it. `boards/shell.py` is the build-side twin of
+  `BACKENDS` — `SHELLS` maps board to the module holding those steps
+  (`boards/{aup_zu3,kv260,vck190,v80}/build.py`) and `shell_steps` reads them
+  out of it, lazily and in order. Two tables and not one because they are read
+  on different machines: the card has no FINN and cannot import a build step.
+  A spec names `shell_steps(device.board)` and never a board's steps directly,
+  so re-targeting a spec moves its shell with it.
 - `DeploymentContents` is a per-board map from artifact to path
   (`lib/result.py: DEPLOYMENT`) checked against the one directory, not a sum
   type that is constructed. `host_for` reads the board out of

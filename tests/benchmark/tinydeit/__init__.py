@@ -16,7 +16,7 @@ The ONNX model is **not** committed. Copy a prepared TinyDeiT export to
 :data:`MODEL`; until then every hypothesis about this model skips.
 """
 
-from boards.vck190 import build as vck190_build
+from boards.shell import shell_steps
 from lib.config import MLO, Config, Device
 from lib.steps import Phase, Step, StepInjection
 from lib.util import suite_dir, uniform_frames
@@ -88,10 +88,10 @@ def _executable_in_python(model, cfg):
 ALREADY_ROLLED = Step("step_already_rolled", _already_rolled)
 EXECUTABLE = Step("step_executable_in_python", _executable_in_python)
 
-#: The VCK190's shell build, which belongs to the card rather than to TinyDeiT.
-#: Any spec targeting a VCK190 injects the same two.
-VCK190_HW_BUILD = vck190_build.HW_BUILD
-VCK190_SW_BUILD = vck190_build.SW_BUILD
+#: The card this is built for. Named here because the shell build is read off
+#: it: which steps wrap FINN's stitched IP into a deployment belongs to the
+#: board rather than to TinyDeiT, and any spec naming a VCK190 gets the same.
+BOARD = Device(board="VCK190", clock_period_ns=5.0)
 
 #: MLO, stated for a model that is already rolled: the values are never read.
 #:
@@ -118,7 +118,7 @@ SPEC = BenchmarkSpec(
         # VCK190 is DDR-only, so the FINNLoop's mem_type resolves to "DDR"; the
         # Versal flow reads its golden reference shell from deps/pynq_golden,
         # which the container entrypoint builds when FINN_VCK190_GOLDEN=1.
-        device=Device(board="VCK190", clock_period_ns=5.0),
+        device=BOARD,
         mlo=ROLLED,
         verification=VERIFICATION,
     ),
@@ -129,6 +129,6 @@ SPEC = BenchmarkSpec(
     injection=StepInjection(
         instead={Phase.PREPARE_MODEL: (), Phase.OPTIMIZE_MODEL: ()},
         before={Phase.CONVERT_TO_HARDWARE: (ALREADY_ROLLED, EXECUTABLE)},
-        after={Phase.GENERATE_OUTPUTS: (VCK190_HW_BUILD, VCK190_SW_BUILD)},
+        after={Phase.GENERATE_OUTPUTS: shell_steps(BOARD.board)},
     ),
 )

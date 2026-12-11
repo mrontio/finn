@@ -15,7 +15,7 @@ from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
 
 from benchmark import BenchmarkSpec
-from boards.kv260 import build as kv260_build
+from boards.shell import shell_steps
 
 from .custom_steps_vgg10 import step_pre_streamline
 
@@ -35,18 +35,23 @@ INJECTION = StepInjection(
     after={STOCK["step_tidy_up"]: (PRE_STREAMLINE,)},
 )
 
-#: The same, plus the shell. FINN's own output generation stops at stitched IP
-#: and a driver; the two steps after it wrap those in an overlay with a cycle
-#: counter in it and stage the deployment the card is sent. Only the spec
-#: naming this one gets them -- the lift to 4D is about the network, the shell
-#: is about the card it is wrapped in.
-KV260_INJECTION = StepInjection(
-    instead=INJECTION.instead,
-    after={
-        **INJECTION.after,
-        Phase.GENERATE_OUTPUTS: (kv260_build.HW_BUILD, kv260_build.SW_BUILD),
-    },
-)
+
+def _with_shell(device: Device) -> StepInjection:
+    """:data:`INJECTION`, plus whatever builds this card's shell.
+
+    FINN's own output generation stops at a stitched IP and a driver; the steps
+    after it wrap those in an overlay with a cycle counter in it and stage the
+    deployment the card is sent. Which steps those are is the board's business
+    -- the lift to 4D is about the network, the shell is about the card it is
+    wrapped in.
+    """
+    return StepInjection(
+        instead=INJECTION.instead,
+        after={
+            **INJECTION.after,
+            Phase.GENERATE_OUTPUTS: shell_steps(device.board),
+        },
+    )
 
 
 #: The area the ZCU104 build synthesised, DMA engines in: 22,039 LUT, 43
@@ -54,7 +59,7 @@ KV260_INJECTION = StepInjection(
 BASELINE = Device(board="AUP-ZU3_8GB", clock_period_ns=10.0)
 
 
-def _spec(device: Device, injection: StepInjection = INJECTION) -> BenchmarkSpec:
+def _spec(device: Device) -> BenchmarkSpec:
     # 4,000 frames at 10.0 ns is the same 25,000-cycle budget per frame as the
     # 10,000 at 4.0 ns this model asked for on a ZCU104, so both builds fold
     # the way that board measured and the pair differ in part and nothing else.
@@ -68,7 +73,7 @@ def _spec(device: Device, injection: StepInjection = INJECTION) -> BenchmarkSpec
             mlo=None,
             verification=VERIFICATION,
         ),
-        injection=injection,
+        injection=_with_shell(device),
     )
 
 
@@ -82,5 +87,5 @@ def _spec(device: Device, injection: StepInjection = INJECTION) -> BenchmarkSpec
 #: folding on both, which is what makes that difference readable.
 SPECS = [
     _spec(BASELINE),
-    _spec(Device(board="KV260_SOM", clock_period_ns=10.0), injection=KV260_INJECTION),
+    _spec(Device(board="KV260_SOM", clock_period_ns=10.0)),
 ]

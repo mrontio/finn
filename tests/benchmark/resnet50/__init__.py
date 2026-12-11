@@ -16,6 +16,7 @@ from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
 
 from benchmark import BenchmarkSpec
+from boards.shell import shell_steps
 
 from .custom_steps_resnet50 import step_resnet50_streamline, step_resnet50_tidy
 
@@ -26,13 +27,15 @@ STREAMLINE = Step("step_resnet50_streamline", step_resnet50_streamline)
 #: tidy step declares by annotating the global input.
 VERIFICATION = uniform_frames((3, 224, 224), DataType["UINT8"], seed=0)
 
+BOARD = Device(board="V80", clock_period_ns=4.0)
+
 
 SPEC = BenchmarkSpec(
     name="resnet50_w1a2",
     onnx=lambda: ModelWrapper(suite_dir("models", "resnet50_w1a2_exported.onnx")),
     config=Config(
         target_fps=5,
-        device=Device(board="V80", clock_period_ns=4.0),
+        device=BOARD,
         mlo=None,
         verification=VERIFICATION,
     ),
@@ -43,5 +46,8 @@ SPEC = BenchmarkSpec(
             Phase.PREPARE_MODEL: (TIDY,),
             Phase.OPTIMIZE_MODEL: (STREAMLINE,),
         },
+        # The shell is the card's, not the network's: the V80's three steps
+        # wrap FINN's stitched IP and driver into what the card is sent.
+        after={Phase.GENERATE_OUTPUTS: shell_steps(BOARD.board)},
     ),
 )

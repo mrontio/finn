@@ -23,7 +23,7 @@ The ONNX model is **not** committed. Copy a quantized BERT export to
 """
 
 import numpy as np
-from boards.vck190 import build as vck190_build
+from boards.shell import shell_steps
 from lib.config import MLO, N_INPUTS, Config, Device
 from lib.steps import Phase, Step, StepInjection
 from lib.util import suite_dir
@@ -53,21 +53,18 @@ CLEANUP = Step("step_bert_cleanup", custom_steps.step_bert_cleanup)
 REMOVE_HEAD = Step("step_remove_head", custom_steps.step_remove_head)
 STREAMLINING = Step("step_bert_streamlining", _streamline)
 
-#: The blueprint's at_end steps: the AMD proprietary V80 shell, built around the
-#: stitched IP, and the artifacts the card needs staged into ``deployment/``.
-#: They run after FINN's own outputs, so :mod:`lib.result` reads the same
-#: estimate, rtlsim and synthesis numbers either way.
-STAGE_REFERENCE_IO = Step("step_stage_reference_io", custom_steps.step_stage_reference_io)
-V80_HW_BUILD = Step("step_v80_hw_build", custom_steps.step_v80_hw_build)
-V80_SW_BUILD = Step("step_v80_sw_build", custom_steps.step_v80_sw_build)
-
-#: The VCK190's equivalent pair, which belong to the card rather than to BERT
-#: and so live under ``boards/vck190`` -- any spec targeting a VCK190 injects
-#: the same two. They rebuild FINN's own Versal overlay with a cycle counter in
-#: it, because ``SimulationPredictsBoard`` compares cycles per frame and the
-#: stock PYNQ driver only has a wall clock.
-VCK190_HW_BUILD = vck190_build.HW_BUILD
-VCK190_SW_BUILD = vck190_build.SW_BUILD
+#: The two cards, which is what the blueprint's at_end steps are read off.
+#:
+#: Those steps -- the AMD proprietary V80 shell built around the stitched IP,
+#: or the VCK190's rebuild of FINN's own Versal overlay with a cycle counter in
+#: it -- belong to the card and not to BERT, and :func:`boards.shell.shell_steps`
+#: is where a board says which it has. They run after FINN's own outputs, so
+#: :mod:`lib.result` reads the same estimate, rtlsim and synthesis numbers
+#: either way.
+VCK190 = Device(board="VCK190", clock_period_ns=5.0)
+#: 250 MHz: what the V80 shell drives the role at, and the clock the cycle
+#: counters in ``boards/v80/execute.py`` tick to.
+V80 = Device(board="V80", clock_period_ns=4.0)
 
 # ---------------------------------------------------------------------------
 # MLO loop-rolling markers -- off for the 1-layer BERT, which has nothing to
@@ -130,13 +127,13 @@ SPEC = BenchmarkSpec(
         # auto-resolves to "DDR"; the Versal flow reads its golden reference
         # shell from deps/pynq_golden/vck190, which the container entrypoint
         # builds there when FINN_VCK190_GOLDEN=1.
-        device=Device(board="VCK190", clock_period_ns=5.0),
+        device=VCK190,
         mlo=None,  # see LOOP_BODY above for the multi-layer case
         verification=VERIFICATION,
     ),
     injection=StepInjection(
         **_BERT,
-        after={Phase.GENERATE_OUTPUTS: (VCK190_HW_BUILD, VCK190_SW_BUILD)},
+        after={Phase.GENERATE_OUTPUTS: shell_steps(VCK190.board)},
     ),
 )
 
@@ -152,15 +149,13 @@ V80_SPEC = BenchmarkSpec(
     onnx=lambda: ModelWrapper(suite_dir(*MODEL)),
     config=Config(
         target_fps=100,
-        # 250 MHz: what the V80 shell drives the role at, and the clock the
-        # cycle counters in boards/v80/execute.py tick to.
-        device=Device(board="V80", clock_period_ns=4.0),
+        device=V80,
         mlo=None,
         verification=VERIFICATION,
     ),
     injection=StepInjection(
         **_BERT,
-        after={Phase.GENERATE_OUTPUTS: (STAGE_REFERENCE_IO, V80_HW_BUILD, V80_SW_BUILD)},
+        after={Phase.GENERATE_OUTPUTS: shell_steps(V80.board)},
     ),
 )
 

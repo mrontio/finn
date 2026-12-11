@@ -24,7 +24,7 @@ from qonnx.transformation.merge_onnx_models import MergeONNXModels
 from qonnx.util.cleanup import cleanup as qonnx_cleanup
 
 from benchmark import BenchmarkSpec
-from boards.kv260 import build as kv260_build
+from boards.shell import shell_steps
 from finn.transformation.qonnx.convert_qonnx_to_finn import ConvertQONNXtoFINN
 from finn.util.basic import make_build_dir
 from finn.util.pytorch import ToTensor
@@ -67,15 +67,21 @@ ADD_POSTPROC = Step("step_add_postproc", _add_postproc)
 #: Both steps run on the QONNX graph, so they go before the dialect conversion.
 INJECTION = StepInjection(before={STOCK["step_qonnx_to_finn"]: (ADD_PREPROC, ADD_POSTPROC)})
 
-#: The same, plus the KV260's own shell: FINN's generate-outputs phase leaves a
-#: stitched IP and a driver, and the two steps after it wrap those in an overlay
-#: with a cycle counter in it and stage the deployment the card is sent. Only
-#: the board whose spec names this one gets them -- the preproc pair is about
-#: the network, the shell is about the card it is wrapped in.
-KV260_INJECTION = StepInjection(
-    before=INJECTION.before,
-    after={Phase.GENERATE_OUTPUTS: (kv260_build.HW_BUILD, kv260_build.SW_BUILD)},
-)
+
+def _with_shell(device: Device) -> StepInjection:
+    """:data:`INJECTION`, plus whatever builds this card's shell.
+
+    FINN's generate-outputs phase leaves a stitched IP and a driver, and the
+    steps after it wrap those in an overlay with a cycle counter in it and
+    stage the deployment the card is sent. Which steps those are is the board's
+    business, not this file's -- the preproc pair is about the network, the
+    shell is about the card it is wrapped in.
+    """
+    return StepInjection(
+        before=INJECTION.before,
+        after={Phase.GENERATE_OUTPUTS: shell_steps(device.board)},
+    )
+
 
 #: Raw uint8 pixels, which is what each graph takes once the preproc is on:
 #: MNIST for the two MLP topologies, CIFAR-10 for the convnet.
@@ -90,7 +96,6 @@ def _spec(
     frames,
     target_fps: int,
     device: Device = BASELINE,
-    injection: StepInjection = INJECTION,
 ) -> BenchmarkSpec:
     name = model if device is BASELINE else "%s_%s" % (model, device.board)
     return BenchmarkSpec(
@@ -102,7 +107,7 @@ def _spec(
             mlo=None,
             verification=frames,
         ),
-        injection=injection,
+        injection=_with_shell(device),
     )
 
 
@@ -119,13 +124,7 @@ SPECS = [
     _spec("cnv-w1a1", CIFAR10, 2_000),
     _spec("cnv-w1a2", CIFAR10, 500),
     _spec("cnv-w2a2", CIFAR10, 500),
-    _spec(
-        "cnv-w1a2",
-        CIFAR10,
-        500,
-        Device(board="KV260_SOM", clock_period_ns=10.0),
-        injection=KV260_INJECTION,
-    ),
+    _spec("cnv-w1a2", CIFAR10, 500, Device(board="KV260_SOM", clock_period_ns=10.0)),
     # 1,000 frames at 5.0 ns is the 200,000-cycle budget the baseline build
     # folded to at 500 and 10.0 ns, so this is that same design on the Versal
     # fabric: 25,748 LUT and 335 BRAM18 synthesised, against 899,840 LUT and

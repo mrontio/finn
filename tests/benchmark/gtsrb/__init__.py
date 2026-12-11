@@ -5,7 +5,7 @@
 
 import numpy as np
 from lib.config import Config, Device
-from lib.steps import STOCK, Step, StepInjection
+from lib.steps import STOCK, Phase, Step, StepInjection
 from lib.util import suite_dir, uniform_frames
 from onnx import helper as oh
 from qonnx.core.datatype import DataType
@@ -13,6 +13,7 @@ from qonnx.core.modelwrapper import ModelWrapper
 from qonnx.transformation.insert_topk import InsertTopK
 
 from benchmark import BenchmarkSpec
+from boards.shell import shell_steps
 
 
 def _add_preproc(model, cfg):
@@ -45,17 +46,21 @@ ADD_POSTPROC = Step("step_add_postproc", _add_postproc)
 VERIFICATION = uniform_frames((3, 32, 32), DataType["UINT8"], seed=0)
 
 
+BOARD = Device(board="AUP-ZU3_8GB", clock_period_ns=10.0)
+
 SPEC = BenchmarkSpec(
     name="cnv_1w1a_gtsrb",
     onnx=lambda: ModelWrapper(suite_dir("models", "cnv_1w1a_gtsrb.onnx")),
     config=Config(
         target_fps=1000,
-        device=Device(board="AUP-ZU3_8GB", clock_period_ns=10.0),
+        device=BOARD,
         mlo=None,
         verification=VERIFICATION,
     ),
     # Both steps run on the QONNX graph, so they go before the dialect conversion.
     injection=StepInjection(
         before={STOCK["step_qonnx_to_finn"]: (ADD_PREPROC, ADD_POSTPROC)},
+        # The shell is the card's, not the network's.
+        after={Phase.GENERATE_OUTPUTS: shell_steps(BOARD.board)},
     ),
 )
