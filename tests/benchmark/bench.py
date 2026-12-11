@@ -5,9 +5,16 @@
 
 ::
 
-    python bench.py build bert_l1_int8 --archives A   -> A/bert_l1_int8/ + A/bert_l1_int8.zip
-    python bert_l1_int8.zip --pci-bus e2              -> bert_l1_int8_run.zip   (on the card)
-    python bench.py judge A/bert_l1_int8_run.zip      -> report.json in the archive
+    python bench.py build bert_l1_int8 --archives A
+        -> A/bert_l1_int8/<sha>/bert_l1_int8/ + A/bert_l1_int8/<sha>/bert_l1_int8.zip
+    python bert_l1_int8.zip --pci-bus e2
+        -> bert_l1_int8_run.zip, beside it   (on the card)
+    python bench.py judge A/bert_l1_int8/<sha>/bert_l1_int8_run.zip
+        -> report.json in the archive
+
+``<sha>`` is the commit ``build`` ran at, so pointing ``--archives`` straight
+at a ``history/`` tree already gives :mod:`plotting.history` the layout it
+reads, with no separate staging step.
 
 The middle line is the card's and is not here: it has no FINN, no repository
 and no tolerances, and what it runs travels inside the archive

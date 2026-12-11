@@ -146,7 +146,7 @@ def _write_verification(verification: VerificationInput, output_dir: str) -> tup
 
 
 def benchmark(spec: BenchmarkSpec, archives: str, force: bool = False) -> str:
-    """Build ``spec`` into ``<archives>/<name>/``. Returns the archive's path.
+    """Build ``spec`` into ``<archives>/<name>/<sha>/<name>/``. Returns the archive's path.
 
     The build itself lands in a fresh directory under ``FINN_BUILD_DIR``, whose
     path is in the log line FINN prints as it starts -- and which is scratch.
@@ -163,5 +163,5 @@ def benchmark(spec: BenchmarkSpec, archives: str, force: bool = False) -> str:
 
     if backend_for(spec.config.device.board) is not None:
         stage_harness(root, spec.config.device.board)
-        pack(root, os.path.join(archives, "%s.zip" % spec.name))
+        pack(root, root + ".zip")
     return root

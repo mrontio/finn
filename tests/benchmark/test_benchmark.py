@@ -99,6 +99,7 @@ from lib.result import (
     SOURCES,
     _accelerator,
     _deployment,
+    _suite_commit,
     _verification,
     ingest,
 )
@@ -1284,7 +1285,8 @@ def test_a_build_is_ingested_into_an_archive_that_outlives_it(tmp_path):
     root = ingest(_spec("VCK190"), output_dir, str(tmp_path / "archives"))
     archive = open_archive(root)
 
-    assert root == str(tmp_path / "archives" / "model")
+    sha = _suite_commit() or "untracked"
+    assert root == str(tmp_path / "archives" / "model" / sha / "model")
     assert present(archive) == {ResultSet.ANALYTIC, ResultSet.SIMULATION, ResultSet.HARDWARE}
 
     facts = expect(facts_of(archive))

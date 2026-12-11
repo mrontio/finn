@@ -418,8 +418,16 @@ def ingest(spec, output_dir: str, archives: str, returncode: int = 0, force: boo
     Nothing here raises for a build that came back short: each result set is
     read on its own and a failure is declared, so a design that would not
     synthesise still arrives with its estimate and its simulation intact.
+
+    Nested under the commit that built it -- ``<archives>/<name>/<sha>/<name>/``
+    -- so that pointing ``--archives`` straight at a ``history/`` tree already
+    gives :mod:`plotting.history` the layout it reads, with no separate staging
+    step. A build ``git`` cannot name nests under ``untracked`` instead, which
+    sorts out of that tree the same way a build the history point disagrees
+    with does.
     """
-    root = os.path.join(archives, spec.name)
+    sha = _suite_commit()
+    root = os.path.join(archives, spec.name, sha or "untracked", spec.name)
     os.makedirs(root, exist_ok=True)
     if os.path.exists(os.path.join(root, fragment_name("build"))) and not force:
         raise FileExistsError("%s already holds a build; pass force to overwrite it" % root)
@@ -442,7 +450,7 @@ def ingest(spec, output_dir: str, archives: str, returncode: int = 0, force: boo
         batch=N_INPUTS,
         external_memory=external_memory,
         build_id=os.path.basename(os.path.normpath(output_dir)),
-        suite_commit=_suite_commit(),
+        suite_commit=sha,
     )
     write_facts(root, facts)
 
